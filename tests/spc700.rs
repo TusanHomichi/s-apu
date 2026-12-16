@@ -286,3 +286,87 @@ fn idle_timer_poll_fast_forward_is_bit_exact_to_single_instruction_stepping() {
         }
     }
 }
+
+#[test]
+fn f0_test_register_ram_write_disable_dividers_and_store_dummy_read() {
+    // 1. $F0 bit 1 = 0 disables ARAM writes while preserving I/O register writes.
+    let mut cpu = Spc700::new();
+    cpu.aram[0x0300] = 0xAA;
+    cpu.write(0x00F0, 0x08); // bit 1 = 0 (RAM writes disabled), bit 3 = 1 (timers enabled)
+    cpu.write(0x0300, 0x55);
+    assert_eq!(
+        cpu.aram[0x0300], 0xAA,
+        "ARAM write must be blocked when $F0.1 = 0"
+    );
+    cpu.write(0x00F4, 0x77);
+    assert_eq!(
+        cpu.read_cpu_port(0),
+        0x77,
+        "I/O latches still update when $F0.1 = 0"
+    );
+    cpu.write(0x00F0, 0x0A); // re-enable RAM writes
+    cpu.write(0x0300, 0x55);
+    assert_eq!(cpu.aram[0x0300], 0x55);
+
+    // 2. $F0 bits 6..=7 divide CPU clock speed (01 -> 2x cycles/instruction).
+    cpu.pc = 0x0200;
+    cpu.aram[0x0200] = 0x00; // NOP (base 2 cycles)
+    cpu.aram[0x0201] = 0x00; // NOP
+    assert_eq!(cpu.step_instruction(), 2);
+    cpu.write(0x00F0, 0x4A); // bits 6..7 = 01 (2x CPU divider)
+    assert_eq!(cpu.step_instruction(), 4);
+
+    // 3. $F0 bits 4..=5 divide timer stage-1 clock (01 -> 2x slower = 256 cycles/tick).
+    let mut tcpu = Spc700::new();
+    tcpu.pc = 0x0200;
+    tcpu.aram[0x0200..0x0202].copy_from_slice(&[0x2F, 0xFE]); // BRA $0200 (4 cycles)
+    tcpu.write(0x00FA, 1);
+    tcpu.write(0x00F1, 0x01); // enable Timer 0
+    tcpu.write(0x00F0, 0x1A); // bits 4..5 = 01 (2x timer divider -> 256 cycles/tick)
+    for _ in 0..32 {
+        tcpu.step_instruction(); // 128 cycles
+    }
+    assert_eq!(
+        tcpu.read(0x00FD),
+        0,
+        "divided T0 must not fire at 128 cycles"
+    );
+    for _ in 0..32 {
+        tcpu.step_instruction(); // 256 cycles total
+    }
+    assert_eq!(tcpu.read(0x00FD), 1, "divided T0 must fire at 256 cycles");
+
+    // 4. Hardware destination dummy-read on MOV dp, A clears $FD timer output,
+    //    whereas MOV (X)+, A (0xAF) does NOT perform a dummy read.
+    let mut dcpu = Spc700::new();
+    dcpu.pc = 0x0200;
+    dcpu.x = 0xFD;
+    dcpu.aram[0x0200..0x0204].copy_from_slice(&[
+        0xAF, // MOV (X)+, A (no dummy read -> preserves $FD output)
+        0xC4, 0xFD, // MOV $FD, A (dummy read -> clears $FD output)
+        0xFF, // STOP
+    ]);
+    dcpu.write(0x00FA, 1);
+    dcpu.write(0x00F1, 0x01);
+    // Advance 128 cycles so Timer 0 output == 1.
+    dcpu.aram[0x0210..0x0212].copy_from_slice(&[0x2F, 0xFE]);
+    dcpu.pc = 0x0210;
+    for _ in 0..32 {
+        dcpu.step_instruction();
+    }
+    dcpu.pc = 0x0200;
+    dcpu.step_instruction(); // MOV (X)+, A (0xAF)
+    assert_eq!(
+        dcpu.read(0x00FD),
+        1,
+        "0xAF must not dummy-read and clear $FD"
+    );
+    // Re-arm Timer 0 output == 1 and execute MOV $FD, A (0xC4).
+    dcpu.pc = 0x0210;
+    for _ in 0..32 {
+        dcpu.step_instruction();
+    }
+    dcpu.pc = 0x0201;
+    dcpu.step_instruction(); // MOV $FD, A (0xC4)
+    assert_eq!(dcpu.read(0x00FD), 0, "0xC4 must dummy-read and clear $FD");
+}

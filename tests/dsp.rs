@@ -3,7 +3,7 @@
 //! LFSR noise, PMON >> 5 + 14-bit clamp, per-voice clipping, FIR 16-bit wrap
 //! on taps 0..6 vs clamp on tap 7, and host voice muting.
 
-use snes_apu::{Dsp, EnvelopeMode, decode_brr_block, decode_brr_into};
+use snes_apu::{Dsp, EnvelopeMode, SnesApu, decode_brr_block, decode_brr_into};
 
 #[test]
 fn brr_decoder_handles_all_four_filters_and_shift_above_12() {
@@ -318,4 +318,64 @@ fn voice_major_batch_step_samples_is_bit_exact_to_scalar_step_sample() {
     assert_eq!(batched, scalar);
     assert_eq!(dsp_b.regs(), dsp_a.regs());
     assert_eq!(aram_b, aram_a);
+}
+
+#[test]
+fn lazy_32_slot_tdm_respects_mid_sample_voice_order_and_clear_echo_buffer() {
+    // Verify that a mid-sample $00F3 write at cycle ~10 affects Voice 5 (slot T19)
+    // on the current sample, whereas writing Voice 0 (slot T3) takes effect on
+    // the next sample.
+    let mut apu = Box::new(SnesApu::new());
+    let cpu = apu.cpu_mut();
+    cpu.aram[0x1E00..0x1E04].copy_from_slice(&[0x00, 0x20, 0x00, 0x20]);
+    cpu.aram[0x2000] = (10 << 4) | 0x03;
+    cpu.aram[0x2001..0x2009].fill(0x77);
+    // Place V5 VOLL write at cycle 15 (T15 < T19) and V0 VOLL write at cycle 25 (T25 > T3).
+    let code = [
+        0x00, 0x00, 0x00, 0x00, 0x00, // 5 NOPs = 10 cycles (T10)
+        0x8F, 0x50, 0xF2, // MOV $F2, #$50 (V5 VOLL, 5 cyc -> T15)
+        0x8F, 0x7F, 0xF3, // MOV $F3, #$7F (at T15 < T19 -> V5 sounds THIS sample!)
+        0x8F, 0x00, 0xF2, // MOV $F2, #$00 (V0 VOLL, 5 cyc -> T25)
+        0x8F, 0x7F, 0xF3, // MOV $F3, #$7F (at T25 > T3 -> V0 sounds NEXT sample!)
+        0x2F, 0xFE,
+    ];
+    cpu.aram[0x0200..0x0200 + code.len()].copy_from_slice(&code);
+    cpu.aram[0x0220..0x0222].copy_from_slice(&[0x2F, 0xFE]); // idle loop
+    cpu.pc = 0x0220;
+
+    let dsp = &mut cpu.dsp;
+    dsp.write_reg(0x5D, 0x1E);
+    dsp.write_reg(0x0C, 0x7F);
+    dsp.write_reg(0x1C, 0x7F);
+    dsp.write_reg(0x6C, 0x20); // echo writes disabled
+    for v in [0u8, 5u8] {
+        let b = v * 0x10;
+        dsp.write_reg(b, 0x00); // start silent
+        dsp.write_reg(b + 1, 0x00);
+        dsp.write_reg(b + 3, 0x10);
+        dsp.write_reg(b + 5, 0x00);
+        dsp.write_reg(b + 7, 0x7F);
+    }
+    dsp.write_reg(0x4C, (1 << 0) | (1 << 5));
+    // Warm up past KON delay on idle loop.
+    for _ in 0..12 {
+        assert_eq!(apu.clock_native_sample(), [0, 0]);
+    }
+    // Start the timed mid-sample write program aligned on sample boundary.
+    apu.cpu_mut().pc = 0x0200;
+    let s_this = apu.clock_native_sample();
+    let s_next = apu.clock_native_sample();
+    assert!(
+        s_this[0] > 5000 && s_next[0] > s_this[0] + 5000,
+        "V5 should sound on current sample ({}) and V0 should join on next sample ({})",
+        s_this[0],
+        s_next[0]
+    );
+
+    // clear_echo_buffer zeroes active ARAM echo region.
+    apu.dsp_mut().write_reg(0x6D, 0x40); // ESA = $4000
+    apu.dsp_mut().write_reg(0x7D, 0x00); // EDL = 0 (4 bytes)
+    apu.cpu_mut().aram[0x4000..0x4004].copy_from_slice(&[0xFE, 0x7F, 0xFE, 0x7F]);
+    apu.clear_echo_buffer();
+    assert_eq!(&apu.cpu().aram[0x4000..0x4004], &[0, 0, 0, 0]);
 }

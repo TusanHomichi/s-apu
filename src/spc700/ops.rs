@@ -6,7 +6,12 @@ impl Spc700 {
     #[inline]
     pub(crate) fn execute_next(&mut self) -> u32 {
         let opcode = self.fetch_u8();
+        self.execute_opcode(opcode)
+    }
 
+    /// Executes an already-fetched SPC700 opcode, returning its base cycle cost.
+    #[inline]
+    pub(crate) fn execute_opcode(&mut self, opcode: u8) -> u32 {
         // Fast-path hot switch for the most frequent SPC700 opcodes (moves,
         // branches, calls/returns, and counter loops), avoiding a second-level
         // column dispatch call while keeping `execute_next` compact in L1 I-cache.
@@ -358,7 +363,7 @@ impl Spc700 {
                 let dst_off = self.fetch_u8();
                 let val = self.read(self.dp(src_off));
                 let dst_addr = self.dp(dst_off);
-                self.write(dst_addr, val);
+                self.write_no_dummy_read(dst_addr, val);
                 5
             }
             _ => unreachable!(),
@@ -716,7 +721,7 @@ impl Spc700 {
             }
             0xAF => {
                 let addr = self.dp(self.x);
-                self.write(addr, self.a);
+                self.write_no_dummy_read(addr, self.a);
                 self.x = self.x.wrapping_add(1);
                 4
             }

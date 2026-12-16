@@ -5,12 +5,13 @@ All notable changes to `snes-apu` are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **S-DSP hardware fidelity:** Replaced 16-sample BRR block buffering with hardware-accurate 4-sample BRR group decoding into a doubled 12-sample circular ring buffer (prefetched during `KON` delay 5/4/3 with zero leading-zero phase lag), added hardware 1-block non-looping (`end=1, loop=0`) `KON` kill, and moved 2-sample `KON`/`KOF` polling to the end of each sample (`T29`).
-- **S-SMP hardware fidelity:** Fixed `CMP dp, #imm` (`0x78`, 5 cycles) and `CMP dp, dp` (`0x69`, 6 cycles) cycle counts to match the Sony SPC700 specification.
-- **Performance (~3× faster):** Added zero-division 32-bit rate-counter event masks, pre-packed 256×4 Gaussian tap tables, unrolled wrap-free FIR echo rings, voice-major 64-sample `Dsp::step_samples` batching, lazy S-DSP catch-up in `Spc700::clock_native_samples`, lazy power-of-two timer syncing, exact cycle-safe idle timer-poll fast-forward, fast-path ARAM memory access, exact 3:2 48 kHz polyphase sinc kernels with 4-lane SIMD-friendly accumulation, and 1:1 native 32 kHz pass-through across all render/mix APIs.
+- **S-DSP hardware fidelity:** Replaced 16-sample BRR block buffering with hardware-accurate 4-sample BRR group decoding into a doubled 12-sample circular ring buffer (prefetched during `KON` delay 5/4/3 with zero leading-zero phase lag), added hardware 1-block non-looping (`end=1, loop=0`) `KON` kill, moved 2-sample `KON`/`KOF` polling to `T29`, and added lazy 32-slot (`T0..T31`) TDM micro-timing for mid-sample `$00F3` register reads and writes.
+- **S-SMP hardware fidelity:** Fixed `CMP dp, #imm` (`0x78`, 5 cycles) and `CMP dp, dp` (`0x69`, 6 cycles) cycle counts, added full `$F0` TEST register support (bit 1 ARAM write-disable, bits 4–5 timer clock divider, bits 6–7 CPU clock divider), and implemented hardware destination dummy-read clearing on `$FD..$FF` stores (excluding `0xAF`/`0xFA`).
+- **Performance (~3.5× faster):** Added a register-cached SPC700 batch loop, zero-division 32-bit rate-counter event masks, pre-packed 256×4 Gaussian tap tables, unrolled wrap-free FIR echo rings with zero-tap fast paths, branch-free constant-envelope 64-sample voice-major `Dsp::step_samples` batching, lazy S-DSP catch-up in `Spc700::clock_native_samples`, lazy power-of-two timer syncing, exact cycle-safe idle timer-poll fast-forward, unrolled 3:2 48 kHz polyphase sinc kernels with 4-lane SIMD-friendly accumulation, and 1:1 native 32 kHz pass-through across all render/mix APIs.
 - **Save-state v2:** Compacted per-voice serialized state from 60 to 44 bytes (`STATE_SIZE` reduced from `66_449` to `66_321` bytes; format version bumped to `2`).
 
 ### Added
+- `SnesApu::clear_echo_buffer` and `Dsp::clear_echo_buffer` helpers for `.spc` players wanting silent echo startup.
 - `Dsp::step_samples` and `Spc700::clock_native_samples` public batch synthesis APIs (bit-identical to single-sample stepping).
 - Optional `.spc` file path arguments on `examples/bench` for benchmarking real soundtracks.
 

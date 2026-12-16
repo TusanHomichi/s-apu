@@ -180,6 +180,17 @@ impl SnesApu {
         self.output_filter = FilterState::new(filter);
     }
 
+    /// Zeroes the active ARAM echo buffer region `[ESA .. ESA + echo_len)` and
+    /// clears the 8-tap FIR history ring.
+    ///
+    /// Real SNES hardware preserves ARAM echo contents across snapshots, so
+    /// [`SnesApu::from_spc_bytes`] / [`SnesApu::load_spc`] leave ARAM intact by
+    /// default; call this helper after loading an `.spc` file if you prefer a
+    /// silent echo buffer start on snapshots with noisy stale ARAM.
+    pub fn clear_echo_buffer(&mut self) {
+        self.cpu.dsp.clear_echo_buffer(&mut self.cpu.aram);
+    }
+
     /// Read-only access to the S-SMP (SPC700 CPU, timers, ARAM, S-DSP).
     pub fn cpu(&self) -> &Spc700 {
         &self.cpu

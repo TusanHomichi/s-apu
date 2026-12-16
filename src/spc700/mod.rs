@@ -295,6 +295,10 @@ impl Spc700 {
             0x00F2 => self.dsp_addr,
             0x00F3 => {
                 self.flush_dsp_batch();
+                let slot = (self.cycle_accum as u8).min(31);
+                if slot > 0 {
+                    self.dsp.step_tdm_to(&mut self.aram, slot);
+                }
                 self.dsp.read_reg(self.dsp_addr)
             }
             0x00F4..=0x00F7 => self.cpu_in[usize::from(addr - 0x00F4)],
@@ -320,22 +324,37 @@ impl Spc700 {
         }
     }
 
-    /// Writes one byte to the S-SMP 16-bit address space (updating I/O latches
-    /// and writing through to underlying ARAM per hardware behavior).
+    /// Writes one byte to the S-SMP 16-bit address space (updating I/O latches,
+    /// performing hardware destination dummy-read on `$FD..$FF` timer outputs,
+    /// and writing through to underlying ARAM when `$F0` bit 1 is set).
     #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        self.write_inner::<true>(addr, val);
+    }
+
+    /// Writes one byte without performing a destination dummy-read (`MOV (X)+, A`
+    /// and `MOV dp, dp` on real SPC700 hardware).
+    #[inline(always)]
+    pub(crate) fn write_no_dummy_read(&mut self, addr: u16, val: u8) {
+        self.write_inner::<false>(addr, val);
+    }
+
+    #[inline(always)]
+    fn write_inner<const DUMMY_READ: bool>(&mut self, addr: u16, val: u8) {
         if self.dsp_batch_pos > self.dsp_batch_produced && self.dsp.aram_write_conflicts(addr) {
             self.flush_dsp_batch();
         }
-        self.aram[usize::from(addr)] = val;
+        if (self.test_reg & 0x02) != 0 {
+            self.aram[usize::from(addr)] = val;
+        }
         if (addr & 0xFFF0) == 0x00F0 {
-            self.write_io(addr, val);
+            self.write_io::<DUMMY_READ>(addr, val);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn write_io(&mut self, addr: u16, val: u8) {
+    fn write_io<const DUMMY_READ: bool>(&mut self, addr: u16, val: u8) {
         match addr {
             0x00F0 => {
                 self.sync_timers();
@@ -348,6 +367,10 @@ impl Spc700 {
             0x00F2 => self.dsp_addr = val,
             0x00F3 => {
                 self.flush_dsp_batch();
+                let slot = (self.cycle_accum as u8).min(31);
+                if slot > 0 {
+                    self.dsp.step_tdm_to(&mut self.aram, slot);
+                }
                 if self.dsp_addr < 0x80 {
                     self.dsp.write_reg(self.dsp_addr, val);
                 }
@@ -359,6 +382,11 @@ impl Spc700 {
                 self.sync_timers();
                 let idx = usize::from(addr - 0x00FA);
                 self.timers[idx].target = val;
+            }
+            0x00FD..=0x00FF if DUMMY_READ => {
+                self.sync_timers();
+                let idx = usize::from(addr - 0x00FD);
+                self.timers[idx].output = 0;
             }
             _ => {}
         }
@@ -385,15 +413,28 @@ impl Spc700 {
         (self.test_reg & 0x09) == 0x08
     }
 
+    #[inline(always)]
+    fn cpu_cycle_shift(&self) -> u32 {
+        // $F0 TEST bits 6..=7 divide S-SMP CPU clock by 1, 2, 4, or 8.
+        u32::from((self.test_reg >> 6) & 0x03)
+    }
+
+    #[inline(always)]
+    fn timer_cycle_shift(&self) -> u32 {
+        // $F0 TEST bits 4..=5 divide timer stage-1 clocks by 1, 2, 4, or 8.
+        u32::from((self.test_reg >> 4) & 0x03)
+    }
+
     /// Flushes any accumulated timer cycles in one shot (power-of-two shifts).
     #[inline(always)]
     pub(crate) fn sync_timers(&mut self) {
         let pending = self.timer_pending;
         if pending != 0 {
             self.timer_pending = 0;
-            self.timers[0].tick_pow2(pending, 7); // 128 cycles (8 kHz)
-            self.timers[1].tick_pow2(pending, 7); // 128 cycles (8 kHz)
-            self.timers[2].tick_pow2(pending, 4); // 16 cycles (64 kHz)
+            let extra = self.timer_cycle_shift();
+            self.timers[0].tick_pow2(pending, 7 + extra); // 128 << extra cycles (8 kHz)
+            self.timers[1].tick_pow2(pending, 7 + extra); // 128 << extra cycles (8 kHz)
+            self.timers[2].tick_pow2(pending, 4 + extra); // 16 << extra cycles (64 kHz)
         }
     }
 
@@ -401,7 +442,8 @@ impl Spc700 {
     /// by its cycle cost, returning the number of CPU cycles elapsed.
     #[inline]
     pub fn step_instruction(&mut self) -> u32 {
-        let cycles = if self.stopped { 4 } else { self.execute_next() };
+        let base_cycles = if self.stopped { 4 } else { self.execute_next() };
+        let cycles = base_cycles << self.cpu_cycle_shift();
         if self.timers_running() {
             self.timer_pending += cycles;
             self.sync_timers();
@@ -420,7 +462,7 @@ impl Spc700 {
     /// bit-identical CPU, timer, ARAM, and cycle state to single-instruction stepping.
     #[inline]
     fn try_skip_idle_timer_poll(&mut self, budget_cycles: u32) -> bool {
-        if self.stopped || !self.timers_running() || self.pc > 0xFFB8 || budget_cycles == 0 {
+        if self.stopped || self.test_reg != 0x0A || self.pc > 0xFFB8 || budget_cycles == 0 {
             return false;
         }
         let pc = usize::from(self.pc);
@@ -564,7 +606,8 @@ impl Spc700 {
             self.idle_hint = false;
         }
         while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
-            let cycles = if self.stopped { 4 } else { self.execute_next() };
+            let base = if self.stopped { 4 } else { self.execute_next() };
+            let cycles = base << self.cpu_cycle_shift();
             self.cycle_accum += cycles;
             if self.timers_running() {
                 self.timer_pending += cycles;
@@ -573,6 +616,464 @@ impl Spc700 {
         self.sync_timers();
         self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
         self.dsp.step_sample(&mut self.aram)
+    }
+
+    /// Register-cached SPC700 fast loop for `clock_native_samples` when `$F0`
+    /// is at its standard `0x0A` setting (`!stopped`, 1× CPU/timer clocks,
+    /// RAM writes enabled). Keeps `pc/a/x/y/sp/psw/cycle_accum/timer_pending`
+    /// in local registers across hot instructions and flushes back to `self`
+    /// only on cold opcodes, I/O accesses, or chunk completion.
+    fn run_cpu_chunk_fast(&mut self, target: u8) {
+        let mut pc = self.pc;
+        let mut a = self.a;
+        let mut x = self.x;
+        let mut y = self.y;
+        let mut sp = self.sp;
+        let mut psw = self.psw;
+        let mut cycle_accum = self.cycle_accum;
+        let mut timer_pending = self.timer_pending;
+        let mut batch_pos = self.dsp_batch_pos;
+
+        macro_rules! flush_locals {
+            () => {
+                self.pc = pc;
+                self.a = a;
+                self.x = x;
+                self.y = y;
+                self.sp = sp;
+                self.psw = psw;
+                self.cycle_accum = cycle_accum;
+                self.timer_pending = timer_pending;
+                self.dsp_batch_pos = batch_pos;
+            };
+        }
+        macro_rules! reload_locals {
+            () => {
+                pc = self.pc;
+                a = self.a;
+                x = self.x;
+                y = self.y;
+                sp = self.sp;
+                psw = self.psw;
+                cycle_accum = self.cycle_accum;
+                timer_pending = self.timer_pending;
+                batch_pos = self.dsp_batch_pos;
+            };
+        }
+        macro_rules! set_nz {
+            ($v:expr) => {{
+                let v: u8 = $v;
+                psw = (psw & !(FLAG_N | FLAG_Z)) | (v & FLAG_N) | if v == 0 { FLAG_Z } else { 0 };
+            }};
+        }
+
+        while batch_pos < target {
+            if self.idle_hint {
+                flush_locals!();
+                let rem_frames = u32::from(target - batch_pos);
+                let budget = rem_frames * SPC_CYCLES_PER_DSP_SAMPLE;
+                if cycle_accum < budget && self.try_skip_idle_timer_poll(budget - cycle_accum) {
+                    let adv = (self.cycle_accum >> 5).min(rem_frames);
+                    self.cycle_accum -= adv << 5;
+                    self.dsp_batch_pos += adv as u8;
+                    reload_locals!();
+                    continue;
+                }
+                reload_locals!();
+                self.idle_hint = false;
+            }
+
+            if cycle_accum >= SPC_CYCLES_PER_DSP_SAMPLE {
+                cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
+                batch_pos += 1;
+                continue;
+            }
+
+            // Guard PC against IPL overlay ($FFC0..=$FFFF) or I/O page ($00F0..=$00FF)
+            // and ensure 3-byte fetch stays in pure ARAM.
+            if pc >= 0xFFBD || (pc & 0xFFF0) == 0x00F0 {
+                flush_locals!();
+                let cycles = self.execute_next();
+                self.cycle_accum += cycles;
+                if self.timers_running() {
+                    self.timer_pending += cycles;
+                }
+                reload_locals!();
+                if self.stopped || self.test_reg != 0x0A {
+                    break;
+                }
+                continue;
+            }
+
+            let op = self.aram[usize::from(pc)];
+            pc = pc.wrapping_add(1);
+
+            let cycles: u32 = match op {
+                // MOV A/Y/X, dp
+                0xE4 | 0xEB | 0xF8 => {
+                    let off = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    let addr = (u16::from(psw & FLAG_P) << 3) | u16::from(off);
+                    let val = if (addr & 0xFFF0) != 0x00F0 {
+                        self.aram[usize::from(addr)]
+                    } else if (0x00F4..=0x00F7).contains(&addr) {
+                        self.cpu_in[usize::from(addr - 0x00F4)]
+                    } else if (0x00FD..=0x00FF).contains(&addr) {
+                        let idx = usize::from(addr - 0x00FD);
+                        let period = if idx == 2 {
+                            TIMER_PERIOD_FAST
+                        } else {
+                            TIMER_PERIOD_SLOW
+                        };
+                        if self.timers[idx].stage1_accum + timer_pending < period {
+                            let v = self.timers[idx].output & 0x0F;
+                            self.timers[idx].output = 0;
+                            v
+                        } else {
+                            flush_locals!();
+                            let v = self.read_slow(addr);
+                            reload_locals!();
+                            v
+                        }
+                    } else {
+                        flush_locals!();
+                        let v = self.read_slow(addr);
+                        reload_locals!();
+                        v
+                    };
+                    match op {
+                        0xE4 => a = val,
+                        0xEB => y = val,
+                        _ => x = val,
+                    }
+                    set_nz!(val);
+                    3
+                }
+                // MOV dp, A/Y/X
+                0xC4 | 0xCB | 0xD8 => {
+                    let off = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    let addr = (u16::from(psw & FLAG_P) << 3) | u16::from(off);
+                    let val = match op {
+                        0xC4 => a,
+                        0xCB => y,
+                        _ => x,
+                    };
+                    if (addr & 0xFFF0) != 0x00F0
+                        && (batch_pos == self.dsp_batch_produced
+                            || !self.dsp.aram_write_conflicts(addr))
+                    {
+                        self.aram[usize::from(addr)] = val;
+                    } else {
+                        flush_locals!();
+                        self.write(addr, val);
+                        reload_locals!();
+                        if self.test_reg != 0x0A {
+                            cycle_accum += 4;
+                            if self.timers_running() {
+                                timer_pending += 4;
+                            }
+                            break;
+                        }
+                    }
+                    4
+                }
+                // MOV A/Y/X, #imm
+                0xE8 => {
+                    a = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    set_nz!(a);
+                    2
+                }
+                0x8D => {
+                    y = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    set_nz!(y);
+                    2
+                }
+                0xCD => {
+                    x = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    set_nz!(x);
+                    2
+                }
+                // MOV dp, #imm
+                0x8F => {
+                    let imm = self.aram[usize::from(pc)];
+                    let off = self.aram[usize::from(pc.wrapping_add(1))];
+                    pc = pc.wrapping_add(2);
+                    let addr = (u16::from(psw & FLAG_P) << 3) | u16::from(off);
+                    if (addr & 0xFFF0) != 0x00F0
+                        && (batch_pos == self.dsp_batch_produced
+                            || !self.dsp.aram_write_conflicts(addr))
+                    {
+                        self.aram[usize::from(addr)] = imm;
+                    } else {
+                        flush_locals!();
+                        self.write(addr, imm);
+                        reload_locals!();
+                        if self.test_reg != 0x0A {
+                            cycle_accum += 5;
+                            if self.timers_running() {
+                                timer_pending += 5;
+                            }
+                            break;
+                        }
+                    }
+                    5
+                }
+                // Branches
+                0xF0 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_Z) != 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        if matches!(rel, -4 | -5 | -7) {
+                            self.idle_hint = true;
+                        }
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0xD0 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_Z) == 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0x90 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_C) == 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0xB0 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_C) != 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0x10 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_N) == 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0x30 => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    if (psw & FLAG_N) != 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        4
+                    } else {
+                        2
+                    }
+                }
+                0x2F => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1).wrapping_add(rel as i16 as u16);
+                    4
+                }
+                // CALL !abs / RET / JMP !abs
+                0x3F => {
+                    let lo = self.aram[usize::from(pc)];
+                    let hi = self.aram[usize::from(pc.wrapping_add(1))];
+                    let ret = pc.wrapping_add(2);
+                    let [rlo, rhi] = ret.to_le_bytes();
+                    self.aram[0x0100 | usize::from(sp)] = rhi;
+                    sp = sp.wrapping_sub(1);
+                    self.aram[0x0100 | usize::from(sp)] = rlo;
+                    sp = sp.wrapping_sub(1);
+                    pc = u16::from_le_bytes([lo, hi]);
+                    8
+                }
+                0x6F => {
+                    sp = sp.wrapping_add(1);
+                    let lo = self.aram[0x0100 | usize::from(sp)];
+                    sp = sp.wrapping_add(1);
+                    let hi = self.aram[0x0100 | usize::from(sp)];
+                    pc = u16::from_le_bytes([lo, hi]);
+                    5
+                }
+                0x5F => {
+                    let lo = self.aram[usize::from(pc)];
+                    let hi = self.aram[usize::from(pc.wrapping_add(1))];
+                    pc = u16::from_le_bytes([lo, hi]);
+                    3
+                }
+                // Register moves & INC/DEC/CLRC/SETC
+                0x5D => {
+                    x = a;
+                    set_nz!(x);
+                    2
+                }
+                0x7D => {
+                    a = x;
+                    set_nz!(a);
+                    2
+                }
+                0xDD => {
+                    a = y;
+                    set_nz!(a);
+                    2
+                }
+                0xFD => {
+                    y = a;
+                    set_nz!(y);
+                    2
+                }
+                0xBC => {
+                    a = a.wrapping_add(1);
+                    set_nz!(a);
+                    2
+                }
+                0x9C => {
+                    a = a.wrapping_sub(1);
+                    set_nz!(a);
+                    2
+                }
+                0x3D => {
+                    x = x.wrapping_add(1);
+                    set_nz!(x);
+                    2
+                }
+                0x1D => {
+                    x = x.wrapping_sub(1);
+                    set_nz!(x);
+                    2
+                }
+                0xFC => {
+                    y = y.wrapping_add(1);
+                    set_nz!(y);
+                    2
+                }
+                0xDC => {
+                    y = y.wrapping_sub(1);
+                    set_nz!(y);
+                    2
+                }
+                0x60 => {
+                    psw &= !FLAG_C;
+                    2
+                }
+                0x80 => {
+                    psw |= FLAG_C;
+                    2
+                }
+                // CMP A, #imm / CMP A, dp
+                0x68 => {
+                    let imm = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    if a >= imm {
+                        psw |= FLAG_C;
+                    } else {
+                        psw &= !FLAG_C;
+                    }
+                    set_nz!(a.wrapping_sub(imm));
+                    2
+                }
+                0x64 => {
+                    let off = self.aram[usize::from(pc)];
+                    pc = pc.wrapping_add(1);
+                    let addr = (u16::from(psw & FLAG_P) << 3) | u16::from(off);
+                    let val = if (addr & 0xFFF0) != 0x00F0 {
+                        self.aram[usize::from(addr)]
+                    } else {
+                        flush_locals!();
+                        let v = self.read_slow(addr);
+                        reload_locals!();
+                        v
+                    };
+                    if a >= val {
+                        psw |= FLAG_C;
+                    } else {
+                        psw &= !FLAG_C;
+                    }
+                    set_nz!(a.wrapping_sub(val));
+                    3
+                }
+                // DBNZ Y, rel
+                0xFE => {
+                    let rel = self.aram[usize::from(pc)] as i8;
+                    pc = pc.wrapping_add(1);
+                    y = y.wrapping_sub(1);
+                    if y != 0 {
+                        pc = pc.wrapping_add(rel as i16 as u16);
+                        6
+                    } else {
+                        4
+                    }
+                }
+                // PUSH / POP A, X, Y
+                0x2D => {
+                    self.aram[0x0100 | usize::from(sp)] = a;
+                    sp = sp.wrapping_sub(1);
+                    4
+                }
+                0x4D => {
+                    self.aram[0x0100 | usize::from(sp)] = x;
+                    sp = sp.wrapping_sub(1);
+                    4
+                }
+                0x6D => {
+                    self.aram[0x0100 | usize::from(sp)] = y;
+                    sp = sp.wrapping_sub(1);
+                    4
+                }
+                0xAE => {
+                    sp = sp.wrapping_add(1);
+                    a = self.aram[0x0100 | usize::from(sp)];
+                    4
+                }
+                0xCE => {
+                    sp = sp.wrapping_add(1);
+                    x = self.aram[0x0100 | usize::from(sp)];
+                    4
+                }
+                0xEE => {
+                    sp = sp.wrapping_add(1);
+                    y = self.aram[0x0100 | usize::from(sp)];
+                    4
+                }
+                // Cold opcode fallback
+                _ => {
+                    flush_locals!();
+                    let cyc = self.execute_opcode(op);
+                    reload_locals!();
+                    if self.stopped || self.test_reg != 0x0A {
+                        let scaled = cyc << self.cpu_cycle_shift();
+                        cycle_accum += scaled;
+                        if self.timers_running() {
+                            timer_pending += scaled;
+                        }
+                        break;
+                    }
+                    cyc
+                }
+            };
+
+            cycle_accum += cycles;
+            timer_pending += cycles;
+        }
+
+        flush_locals!();
     }
 
     /// Generates `out.len()` native 32 kHz stereo samples using lazy S-DSP
@@ -587,33 +1088,20 @@ impl Spc700 {
             self.dsp_batch_produced = 0;
 
             while self.dsp_batch_pos < target {
-                if self.idle_hint {
-                    let rem_frames = u32::from(target - self.dsp_batch_pos);
-                    let budget = rem_frames * SPC_CYCLES_PER_DSP_SAMPLE;
-                    if self.cycle_accum < budget
-                        && self.try_skip_idle_timer_poll(budget - self.cycle_accum)
-                    {
-                        let adv = (self.cycle_accum >> 5).min(rem_frames);
-                        self.cycle_accum -= adv << 5;
-                        self.dsp_batch_pos += adv as u8;
-                        continue;
-                    }
-                    self.idle_hint = false;
+                if !self.stopped && self.test_reg == 0x0A {
+                    self.run_cpu_chunk_fast(target);
+                    continue;
                 }
                 while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
-                    let cycles = if self.stopped { 4 } else { self.execute_next() };
+                    let base = if self.stopped { 4 } else { self.execute_next() };
+                    let cycles = base << self.cpu_cycle_shift();
                     self.cycle_accum += cycles;
                     if self.timers_running() {
                         self.timer_pending += cycles;
                     }
-                    if self.idle_hint {
-                        break;
-                    }
                 }
-                if self.cycle_accum >= SPC_CYCLES_PER_DSP_SAMPLE {
-                    self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
-                    self.dsp_batch_pos += 1;
-                }
+                self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
+                self.dsp_batch_pos += 1;
             }
 
             self.sync_timers();
@@ -633,7 +1121,8 @@ impl Spc700 {
             self.idle_hint = false;
         }
         while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
-            let cycles = if self.stopped { 4 } else { self.execute_next() };
+            let base = if self.stopped { 4 } else { self.execute_next() };
+            let cycles = base << self.cpu_cycle_shift();
             self.cycle_accum += cycles;
             if self.timers_running() {
                 self.timer_pending += cycles;
@@ -690,7 +1179,9 @@ impl Spc700 {
 
     #[inline(always)]
     pub(crate) fn push_u8(&mut self, val: u8) {
-        self.aram[0x0100 | usize::from(self.sp)] = val;
+        if (self.test_reg & 0x02) != 0 {
+            self.aram[0x0100 | usize::from(self.sp)] = val;
+        }
         self.sp = self.sp.wrapping_sub(1);
     }
 

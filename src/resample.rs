@@ -283,7 +283,22 @@ impl Resampler {
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
             ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
-                for frame in out {
+                let mut rest = out;
+                while !rest.is_empty() && self.phase_num != 0 {
+                    rest[0] = self.step_sinc_48k(&mut next_native);
+                    rest = &mut rest[1..];
+                }
+                let (chunks, rem) = rest.as_chunks_mut::<3>();
+                for tri in chunks {
+                    tri[0] = self.sample_sinc_kernel(&SINC_48K[0]);
+                    tri[1] = self.sample_sinc_kernel(&SINC_48K[2]);
+                    let s0 = next_native();
+                    self.push_sample(s0);
+                    tri[2] = self.sample_sinc_kernel(&SINC_48K[1]);
+                    let s1 = next_native();
+                    self.push_sample(s1);
+                }
+                for frame in rem {
                     *frame = self.step_sinc_48k(&mut next_native);
                 }
             }
@@ -397,7 +412,26 @@ impl Resampler {
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
             ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
-                for frame in out {
+                let mut rest = out;
+                while !rest.is_empty() && self.phase_num != 0 {
+                    let [l, r] = post(self.step_sinc_48k(&mut next_native));
+                    rest[0] = [f32_to_i16(l), f32_to_i16(r)];
+                    rest = &mut rest[1..];
+                }
+                let (chunks, rem) = rest.as_chunks_mut::<3>();
+                for tri in chunks {
+                    let [l0, r0] = post(self.sample_sinc_kernel(&SINC_48K[0]));
+                    tri[0] = [f32_to_i16(l0), f32_to_i16(r0)];
+                    let [l1, r1] = post(self.sample_sinc_kernel(&SINC_48K[2]));
+                    tri[1] = [f32_to_i16(l1), f32_to_i16(r1)];
+                    let s0 = next_native();
+                    self.push_sample(s0);
+                    let [l2, r2] = post(self.sample_sinc_kernel(&SINC_48K[1]));
+                    tri[2] = [f32_to_i16(l2), f32_to_i16(r2)];
+                    let s1 = next_native();
+                    self.push_sample(s1);
+                }
+                for frame in rem {
                     let [l, r] = post(self.step_sinc_48k(&mut next_native));
                     *frame = [f32_to_i16(l), f32_to_i16(r)];
                 }
