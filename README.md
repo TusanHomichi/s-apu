@@ -1,6 +1,6 @@
 # s-apu
 
-[![CI](https://github.com/TusanHomichi/snes-apu/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/snes-apu/actions/workflows/ci.yml)
+[![CI](https://github.com/TusanHomichi/s-apu/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/s-apu/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/s-apu.svg)](https://crates.io/crates/s-apu)
 [![docs.rs](https://docs.rs/s-apu/badge.svg)](https://docs.rs/s-apu)
 
@@ -25,8 +25,8 @@ snapshot ([`examples/spc.rs`](examples/spc.rs)), or run the throughput
 benchmark ([`examples/bench.rs`](examples/bench.rs)):
 
 ```sh
-git clone https://github.com/TusanHomichi/snes-apu.git
-cd snes-apu
+git clone https://github.com/TusanHomichi/s-apu.git
+cd s-apu
 cargo run --release --example tone -- tone.wav
 cargo run --release --example spc -- track.spc track.wav
 cargo run --release --example bench -- [track.spc ...]
