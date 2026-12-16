@@ -93,10 +93,8 @@ impl Spc700 {
                         let dst = self.read(dst_addr);
                         if let Some(res) = self.eval_alu(op, dst, imm) {
                             self.write(dst_addr, res);
-                            5
-                        } else {
-                            4
                         }
+                        5
                     } else {
                         if let Some(res) = self.eval_alu(op, self.a, imm) {
                             self.a = res;
@@ -123,10 +121,8 @@ impl Spc700 {
                         let lhs = self.read(dst_addr);
                         if let Some(res) = self.eval_alu(op, lhs, rhs) {
                             self.write(dst_addr, res);
-                            6
-                        } else {
-                            5
                         }
+                        6
                     }
                 }
                 _ => unreachable!(),
@@ -285,6 +281,7 @@ impl Spc700 {
         }
     }
 
+    #[inline(always)]
     pub(super) fn eval_alu(&mut self, op: AluOp, lhs: u8, rhs: u8) -> Option<u8> {
         match op {
             AluOp::Or => {
@@ -311,6 +308,7 @@ impl Spc700 {
         }
     }
 
+    #[inline(always)]
     pub(super) fn eval_rmw(&mut self, op: RmwOp, val: u8) -> u8 {
         let res = match op {
             RmwOp::Asl => {
@@ -338,11 +336,13 @@ impl Spc700 {
         res
     }
 
+    #[inline(always)]
     pub(super) fn cmp_u8(&mut self, lhs: u8, rhs: u8) {
         self.set_flag(FLAG_C, lhs >= rhs);
         self.set_nz(lhs.wrapping_sub(rhs));
     }
 
+    #[inline(always)]
     pub(super) fn adc_u8(&mut self, lhs: u8, rhs: u8) -> u8 {
         let carry = u16::from(self.flag(FLAG_C));
         let sum = u16::from(lhs) + u16::from(rhs) + carry;

@@ -194,3 +194,95 @@ fn spc_file_roundtrip_and_apu_playback() {
         "Timer 0 must tick even when ARAM[$00F0] == 0xFF in .spc snapshot"
     );
 }
+
+#[test]
+fn cmp_dp_opcodes_match_hardware_cycle_counts() {
+    // 0x78: CMP dp, #imm = 5 cycles; 0x69: CMP dp, dp = 6 cycles.
+    let mut cpu = Spc700::new();
+    cpu.pc = 0x0200;
+    cpu.aram[0x0010] = 0x42;
+    cpu.aram[0x0011] = 0x42;
+    cpu.aram[0x0200..0x0206].copy_from_slice(&[
+        0x78, 0x42, 0x10, // CMP $10, #$42 (5 cycles)
+        0x69, 0x11, 0x10, // CMP $10, $11  (6 cycles)
+    ]);
+    assert_eq!(cpu.step_instruction(), 5);
+    assert_eq!(cpu.step_instruction(), 6);
+}
+
+#[test]
+fn idle_timer_poll_fast_forward_is_bit_exact_to_single_instruction_stepping() {
+    // Test all four accelerated loop shapes across target=0 (256), 1, 5, 19:
+    // 1) 4-byte DP: MOV A, $FD ; BEQ -4
+    // 2) 5-byte ABS: MOV Y, !$00FD ; BEQ -5
+    // 3) 7-byte CALL + BNE+3/RET + MOV Y, $FD ; BEQ -7
+    // 4) 7-byte CALL + BEQ->RET + MOV Y, $FD ; BEQ -7
+    struct IdleCase<'a> {
+        name: &'a str,
+        code: &'a [u8],
+        sub: Option<(u16, &'a [u8])>,
+    }
+    let cases = [
+        IdleCase {
+            name: "dp_poll",
+            code: &[0xE4, 0xFD, 0xF0, 0xFC, 0x3D, 0x2F, 0xF9],
+            sub: None,
+        },
+        IdleCase {
+            name: "abs_poll",
+            code: &[0xEC, 0xFD, 0x00, 0xF0, 0xFB, 0x3D, 0x2F, 0xF8],
+            sub: None,
+        },
+        IdleCase {
+            name: "call_bne_ret",
+            code: &[0x3F, 0x00, 0x03, 0xEB, 0xFD, 0xF0, 0xF9, 0x3D, 0x2F, 0xF6],
+            sub: Some((0x0300, &[0xF8, 0xF4, 0xD0, 0x03, 0x6F])),
+        },
+        IdleCase {
+            name: "call_beq_ret",
+            code: &[0x3F, 0x00, 0x03, 0xEB, 0xFD, 0xF0, 0xF9, 0x3D, 0x2F, 0xF6],
+            sub: Some((0x0300, &[0xF8, 0xF4, 0xF0, 0x02, 0x00, 0x00, 0x6F])),
+        },
+    ];
+
+    for IdleCase { name, code, sub } in cases {
+        for target in [1u8, 5, 19, 0] {
+            let mut batch_apu = Box::new(SnesApu::new());
+            let mut step_apu = Box::new(SnesApu::new());
+            for apu in [&mut batch_apu, &mut step_apu] {
+                let cpu = apu.cpu_mut();
+                cpu.pc = 0x0200;
+                cpu.aram[0x0200..0x0200 + code.len()].copy_from_slice(code);
+                if let Some((addr, sub_bytes)) = sub {
+                    let s = usize::from(addr);
+                    cpu.aram[s..s + sub_bytes.len()].copy_from_slice(sub_bytes);
+                }
+                cpu.write(0x00FA, target);
+                cpu.write(0x00F1, 0x01); // enable Timer 0
+            }
+
+            let mut batch_out = vec![[0i16; 2]; 256];
+            batch_apu.clock_native_samples(&mut batch_out);
+
+            let mut step_out = Vec::with_capacity(256);
+            step_apu.step_cycles(256 * 32, |s| step_out.push(s));
+
+            assert_eq!(batch_out, step_out, "{name} target={target} audio");
+            assert_eq!(
+                batch_apu.cpu_state(),
+                step_apu.cpu_state(),
+                "{name} target={target} cpu_state"
+            );
+            assert_eq!(
+                batch_apu.timer_state(0),
+                step_apu.timer_state(0),
+                "{name} target={target} timer0"
+            );
+            assert_eq!(
+                batch_apu.cpu().aram,
+                step_apu.cpu().aram,
+                "{name} target={target} aram"
+            );
+        }
+    }
+}

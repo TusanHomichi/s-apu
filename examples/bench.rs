@@ -56,6 +56,23 @@ fn busy_apu(mode: ResampleMode) -> Box<SnesApu> {
     apu
 }
 
+fn bench_native(mut apu: Box<SnesApu>, seconds: u32) -> (f64, i64) {
+    let mut buf = vec![[0i16; 2]; 1024];
+    let total = (DSP_SAMPLE_RATE * seconds) as usize;
+    let start = Instant::now();
+    let mut done = 0;
+    let mut acc = 0i64;
+    while done < total {
+        let n = (total - done).min(buf.len());
+        apu.clock_native_samples(&mut buf[..n]);
+        acc = acc
+            .wrapping_add(i64::from(buf[n - 1][0]))
+            .wrapping_add(i64::from(buf[n - 1][1]));
+        done += n;
+    }
+    (f64::from(seconds) / start.elapsed().as_secs_f64(), acc)
+}
+
 fn bench_render(mut apu: Box<SnesApu>, seconds: u32) -> (f64, f64) {
     let mut buf = vec![[0.0_f32; 2]; 1024];
     let total = 48_000 * (seconds as usize);
@@ -72,18 +89,33 @@ fn bench_render(mut apu: Box<SnesApu>, seconds: u32) -> (f64, f64) {
 }
 
 fn main() {
-    let seconds = 5u32;
-
-    let mut native = busy_apu(ResampleMode::BandLimited);
-    let samples = (DSP_SAMPLE_RATE * seconds) as usize;
-    let start = Instant::now();
-    let mut acc = 0i64;
-    for _ in 0..samples {
-        let [l, r] = native.clock_native_sample();
-        acc = acc.wrapping_add(i64::from(l)).wrapping_add(i64::from(r));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let seconds = 10u32;
+        for path in &args {
+            let data = std::fs::read(path).expect("read spc file");
+            let make = |mode: ResampleMode, filter: OutputFilter| {
+                Box::new(
+                    SnesApu::from_spc_bytes(&data)
+                        .expect("valid spc")
+                        .with_resample_mode(mode)
+                        .with_output_filter(filter),
+                )
+            };
+            let (nat_x, a0) = bench_native(make(ResampleMode::Linear, OutputFilter::None), seconds);
+            let (lin_x, f1) = bench_render(make(ResampleMode::Linear, OutputFilter::None), seconds);
+            let (sinc_x, f2) =
+                bench_render(make(ResampleMode::BandLimited, OutputFilter::None), seconds);
+            black_box((a0, f1 + f2));
+            println!(
+                "{path}: 32k_native={nat_x:6.1}x  48k_linear={lin_x:6.1}x  48k_sinc={sinc_x:6.1}x"
+            );
+        }
+        return;
     }
-    let native_x = f64::from(seconds) / start.elapsed().as_secs_f64();
 
+    let seconds = 5u32;
+    let (native_x, acc) = bench_native(busy_apu(ResampleMode::BandLimited), seconds);
     let (lin_x, f1) = bench_render(busy_apu(ResampleMode::Linear), seconds);
     let (sinc_x, f2) = bench_render(busy_apu(ResampleMode::BandLimited), seconds);
     let mut filt = busy_apu(ResampleMode::BandLimited);
@@ -97,7 +129,7 @@ fn main() {
         STATE_SIZE
     );
     println!("snes-apu throughput ({seconds}s busy 8-voice + echo + SPC700 timer loop):");
-    println!("  clock_native_sample (32 kHz):               {native_x:6.1}x realtime");
+    println!("  clock_native_samples (32 kHz):              {native_x:6.1}x realtime");
     println!("  render_stereo_f32 Linear 48k:               {lin_x:6.1}x realtime");
     println!("  render_stereo_f32 Sinc (32-tap) 48k:        {sinc_x:6.1}x realtime");
     println!("  render_stereo_f32 Sinc+SnesAnalog 48k:      {filt_x:6.1}x realtime");

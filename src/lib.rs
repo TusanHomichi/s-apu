@@ -314,9 +314,7 @@ impl SnesApu {
 
     /// Fills `out` with native 32 kHz 16-bit stereo PCM samples.
     pub fn clock_native_samples(&mut self, out: &mut [[i16; 2]]) {
-        for frame in out {
-            *frame = self.cpu.step_dsp_frame();
-        }
+        self.cpu.clock_native_samples(out);
     }
 
     /// Fills `out` with `[left, right]` normalized `f32` frames at
@@ -329,7 +327,7 @@ impl SnesApu {
     pub fn render_stereo_f32(&mut self, sample_rate_hz: u32, out: &mut [[f32; 2]]) {
         let cpu = &mut self.cpu;
         self.resampler
-            .render_f32(sample_rate_hz, out, || cpu.step_dsp_frame());
+            .render_f32(sample_rate_hz, out, |buf| cpu.clock_native_samples(buf));
         self.output_filter.prepare(sample_rate_hz);
         if !self.output_filter.is_bypass() {
             for frame in out {
@@ -352,7 +350,7 @@ impl SnesApu {
             sample_rate_hz,
             gain,
             out,
-            || cpu.step_dsp_frame(),
+            |buf| cpu.clock_native_samples(buf),
             |frame| filter.process(frame),
         );
     }
@@ -364,13 +362,21 @@ impl SnesApu {
     ///
     /// Panics when `sample_rate_hz` is 0.
     pub fn render_stereo_i16(&mut self, sample_rate_hz: u32, out: &mut [[i16; 2]]) {
+        self.output_filter.prepare(sample_rate_hz);
+        if sample_rate_hz == DSP_SAMPLE_RATE
+            && !self.resampler.primed
+            && self.resampler.mode == ResampleMode::Linear
+            && self.output_filter.is_bypass()
+        {
+            self.clock_native_samples(out);
+            return;
+        }
         let cpu = &mut self.cpu;
         let filter = &mut self.output_filter;
-        filter.prepare(sample_rate_hz);
         self.resampler.render_i16(
             sample_rate_hz,
             out,
-            || cpu.step_dsp_frame(),
+            |buf| cpu.clock_native_samples(buf),
             |frame| filter.process(frame),
         );
     }
@@ -389,7 +395,7 @@ impl SnesApu {
             sample_rate_hz,
             gain,
             out,
-            || cpu.step_dsp_frame(),
+            |buf| cpu.clock_native_samples(buf),
             |frame| filter.process(frame),
         );
     }

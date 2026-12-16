@@ -4,7 +4,7 @@
 mod alu;
 mod ops;
 
-use crate::dsp::Dsp;
+use crate::dsp::{DSP_BATCH_MAX, Dsp};
 use crate::spc_file::{SPC_FILE_SIZE, SPC_HEADER_MAGIC, SpcError, SpcFile};
 
 /// SPC700 processor status word (PSW) flag bits.
@@ -66,18 +66,25 @@ pub(crate) struct Timer {
 }
 
 impl Timer {
+    #[inline(always)]
+    fn tick_pow2(&mut self, cycles: u32, shift: u32) {
+        let total = self.stage1_accum + cycles;
+        let ticks = total >> shift;
+        self.stage1_accum = total & ((1u32 << shift) - 1);
+        if ticks != 0 && self.enabled {
+            self.advance_stage2(ticks);
+        }
+    }
+
     #[inline]
-    fn tick(&mut self, cycles: u32, period: u32) {
-        self.stage1_accum += cycles;
-        while self.stage1_accum >= period {
-            self.stage1_accum -= period;
-            if self.enabled {
-                self.stage2 = self.stage2.wrapping_add(1);
-                if self.stage2 == self.target {
-                    self.stage2 = 0;
-                    self.output = self.output.wrapping_add(1) & 0x0F;
-                }
+    fn advance_stage2(&mut self, mut ticks: u32) {
+        while ticks > 0 {
+            self.stage2 = self.stage2.wrapping_add(1);
+            if self.stage2 == self.target {
+                self.stage2 = 0;
+                self.output = (self.output + 1) & 0x0F;
             }
+            ticks -= 1;
         }
     }
 
@@ -108,8 +115,16 @@ pub struct Spc700 {
     pub(crate) cpu_in: [u8; 4],
     pub(crate) cpu_out: [u8; 4],
     pub(crate) timers: [Timer; 3],
+    pub(crate) timer_pending: u32,
     pub(crate) cycle_accum: u32,
     pub(crate) stopped: bool,
+    /// Transient scratch buffer used exclusively during `clock_native_samples`
+    /// for lazy S-DSP batch catch-up (always empty outside that call; not
+    /// part of the serialized state format).
+    dsp_batch_buf: [[i16; 2]; DSP_BATCH_MAX],
+    dsp_batch_pos: u8,
+    dsp_batch_produced: u8,
+    pub(crate) idle_hint: bool,
 }
 
 impl Default for Spc700 {
@@ -137,8 +152,13 @@ impl Spc700 {
             cpu_in: [0; 4],
             cpu_out: [0; 4],
             timers: [Timer::default(); 3],
+            timer_pending: 0,
             cycle_accum: 0,
             stopped: false,
+            dsp_batch_buf: [[0; 2]; DSP_BATCH_MAX],
+            dsp_batch_pos: 0,
+            dsp_batch_produced: 0,
+            idle_hint: false,
         }
     }
 
@@ -159,8 +179,12 @@ impl Spc700 {
         self.cpu_in = [0; 4];
         self.cpu_out = [0; 4];
         self.timers = [Timer::default(); 3];
+        self.timer_pending = 0;
         self.cycle_accum = 0;
         self.stopped = false;
+        self.dsp_batch_pos = 0;
+        self.dsp_batch_produced = 0;
+        self.idle_hint = false;
     }
 
     /// Loads a parsed [`SpcFile`] snapshot into this S-SMP and S-DSP.
@@ -241,17 +265,50 @@ impl Spc700 {
         self.stopped
     }
 
+    /// Catches up any deferred S-DSP samples inside `clock_native_samples`
+    /// before an observable DSP register or ARAM interaction.
+    #[inline(always)]
+    fn flush_dsp_batch(&mut self) {
+        let produced = usize::from(self.dsp_batch_produced);
+        let pos = usize::from(self.dsp_batch_pos);
+        if pos > produced {
+            self.dsp
+                .step_samples(&mut self.aram, &mut self.dsp_batch_buf[produced..pos]);
+            self.dsp_batch_produced = self.dsp_batch_pos;
+        }
+    }
+
     /// Reads one byte from the S-SMP 16-bit address space (including I/O ports
     /// `$00F0..=$00FF` and the `$FFC0..=$FFFF` IPL ROM overlay when enabled).
+    #[inline(always)]
     pub fn read(&mut self, addr: u16) -> u8 {
+        if (addr & 0xFFF0) != 0x00F0 && addr < 0xFFC0 {
+            return self.aram[usize::from(addr)];
+        }
+        self.read_slow(addr)
+    }
+
+    #[inline]
+    fn read_slow(&mut self, addr: u16) -> u8 {
         match addr {
             0x00F0 | 0x00F1 | 0x00FA..=0x00FC => 0,
             0x00F2 => self.dsp_addr,
-            0x00F3 => self.dsp.read_reg(self.dsp_addr),
+            0x00F3 => {
+                self.flush_dsp_batch();
+                self.dsp.read_reg(self.dsp_addr)
+            }
             0x00F4..=0x00F7 => self.cpu_in[usize::from(addr - 0x00F4)],
             0x00F8 | 0x00F9 => self.aram[usize::from(addr)],
             0x00FD..=0x00FF => {
                 let idx = usize::from(addr - 0x00FD);
+                let period = if idx == 2 {
+                    TIMER_PERIOD_FAST
+                } else {
+                    TIMER_PERIOD_SLOW
+                };
+                if self.timers[idx].stage1_accum + self.timer_pending >= period {
+                    self.sync_timers();
+                }
                 let val = self.timers[idx].output & 0x0F;
                 self.timers[idx].output = 0;
                 val
@@ -265,13 +322,32 @@ impl Spc700 {
 
     /// Writes one byte to the S-SMP 16-bit address space (updating I/O latches
     /// and writing through to underlying ARAM per hardware behavior).
+    #[inline(always)]
     pub fn write(&mut self, addr: u16, val: u8) {
+        if self.dsp_batch_pos > self.dsp_batch_produced && self.dsp.aram_write_conflicts(addr) {
+            self.flush_dsp_batch();
+        }
         self.aram[usize::from(addr)] = val;
+        if (addr & 0xFFF0) == 0x00F0 {
+            self.write_io(addr, val);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_io(&mut self, addr: u16, val: u8) {
         match addr {
-            0x00F0 => self.test_reg = val,
-            0x00F1 => self.write_control(val),
+            0x00F0 => {
+                self.sync_timers();
+                self.test_reg = val;
+            }
+            0x00F1 => {
+                self.sync_timers();
+                self.write_control(val);
+            }
             0x00F2 => self.dsp_addr = val,
             0x00F3 => {
+                self.flush_dsp_batch();
                 if self.dsp_addr < 0x80 {
                     self.dsp.write_reg(self.dsp_addr, val);
                 }
@@ -280,6 +356,7 @@ impl Spc700 {
                 self.cpu_out[usize::from(addr - 0x00F4)] = val;
             }
             0x00FA..=0x00FC => {
+                self.sync_timers();
                 let idx = usize::from(addr - 0x00FA);
                 self.timers[idx].target = val;
             }
@@ -302,10 +379,22 @@ impl Spc700 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn timers_running(&self) -> bool {
         // $F0 TEST: bit 3 enables timers globally; bit 0 freezes timers when set.
-        (self.test_reg & 0x08) != 0 && (self.test_reg & 0x01) == 0
+        (self.test_reg & 0x09) == 0x08
+    }
+
+    /// Flushes any accumulated timer cycles in one shot (power-of-two shifts).
+    #[inline(always)]
+    pub(crate) fn sync_timers(&mut self) {
+        let pending = self.timer_pending;
+        if pending != 0 {
+            self.timer_pending = 0;
+            self.timers[0].tick_pow2(pending, 7); // 128 cycles (8 kHz)
+            self.timers[1].tick_pow2(pending, 7); // 128 cycles (8 kHz)
+            self.timers[2].tick_pow2(pending, 4); // 16 cycles (64 kHz)
+        }
     }
 
     /// Executes one SPC700 instruction and advances the three hardware timers
@@ -314,106 +403,323 @@ impl Spc700 {
     pub fn step_instruction(&mut self) -> u32 {
         let cycles = if self.stopped { 4 } else { self.execute_next() };
         if self.timers_running() {
-            self.timers[0].tick(cycles, TIMER_PERIOD_SLOW);
-            self.timers[1].tick(cycles, TIMER_PERIOD_SLOW);
-            self.timers[2].tick(cycles, TIMER_PERIOD_FAST);
+            self.timer_pending += cycles;
+            self.sync_timers();
         }
         cycles
+    }
+
+    /// Exact cycle-safe fast-forward for tight side-effect-free timer-poll loops:
+    /// - 4-byte direct-page (`P == 0`, 7 cycles/iter): `MOV A/X/Y, $FD..$FF ; BEQ -4`
+    /// - 5-byte absolute (any `P`, 8 cycles/iter):     `MOV A/X/Y, !$00FD..$00FF ; BEQ -5`
+    /// - 7-byte direct-page (`P == 0`, 25/27 cycles):  `CALL host_check ; MOV A/X/Y, $FD..$FF ; BEQ -7`
+    ///   where `host_check` only reads a zeroed `$F4..$F7` CPUIO port and immediately returns.
+    ///
+    /// Advances exact multiples of the loop body up to `budget_cycles` only
+    /// while the polled timer's output is guaranteed to remain zero, producing
+    /// bit-identical CPU, timer, ARAM, and cycle state to single-instruction stepping.
+    #[inline]
+    fn try_skip_idle_timer_poll(&mut self, budget_cycles: u32) -> bool {
+        if self.stopped || !self.timers_running() || self.pc > 0xFFB8 || budget_cycles == 0 {
+            return false;
+        }
+        let pc = usize::from(self.pc);
+        let b = &self.aram[pc..pc + 7];
+        let (reg, extra_reg, timer_idx, loop_cycles, poll_offset) = if (self.psw & FLAG_P) == 0
+            && b[2] == 0xF0
+            && b[3] == 0xFC
+            && (0xFD..=0xFF).contains(&b[1])
+        {
+            let reg = match b[0] {
+                0xE4 => 0u8, // A
+                0xEB => 1,   // Y
+                0xF8 => 2,   // X
+                _ => return false,
+            };
+            (reg, 3u8, usize::from(b[1] - 0xFD), 7u32, 0u32)
+        } else if b[2] == 0x00 && b[3] == 0xF0 && b[4] == 0xFB && (0xFD..=0xFF).contains(&b[1]) {
+            let reg = match b[0] {
+                0xE5 => 0u8, // A
+                0xEC => 1,   // Y
+                0xE9 => 2,   // X
+                _ => return false,
+            };
+            (reg, 3u8, usize::from(b[1] - 0xFD), 8u32, 0u32)
+        } else if (self.psw & FLAG_P) == 0
+            && b[0] == 0x3F
+            && b[5] == 0xF0
+            && b[6] == 0xF9
+            && (0xFD..=0xFF).contains(&b[4])
+        {
+            // CALL sub ; MOV reg, $FD..$FF ; BEQ -7
+            let reg = match b[3] {
+                0xE4 => 0u8,
+                0xEB => 1,
+                0xF8 => 2,
+                _ => return false,
+            };
+            let sub = u16::from_le_bytes([b[1], b[2]]);
+            if sub > 0xFFB8 {
+                return false;
+            }
+            let s = &self.aram[usize::from(sub)..usize::from(sub) + 5];
+            let extra_reg = match s[0] {
+                0xE4 => 0u8,
+                0xEB => 1,
+                0xF8 => 2,
+                _ => return false,
+            };
+            if !(0xF4..=0xF7).contains(&s[1]) || self.cpu_in[usize::from(s[1] - 0xF4)] != 0 {
+                return false;
+            }
+            let (sub_cycles, sub_offset) = if s[2] == 0xD0 && s[4] == 0x6F {
+                // CALL (8) + MOV r,$F4..$F7 (3) + BNE not-taken (2) + RET (5) = 18 before MOV r,$FD
+                (25u32, 18u32)
+            } else if s[2] == 0xF0 {
+                let target = sub.wrapping_add(4).wrapping_add(s[3] as i8 as i16 as u16);
+                if target >= 0xFFC0 || self.aram[usize::from(target)] != 0x6F {
+                    return false;
+                }
+                // CALL (8) + MOV r,$F4..$F7 (3) + BEQ taken (4) + RET (5) = 20 before MOV r,$FD
+                (27u32, 20u32)
+            } else {
+                return false;
+            };
+            // Ensure the stack already contains the return address (true after
+            // 1 real iteration so stack ARAM stays 100% bit-identical).
+            let ret_pc = self.pc.wrapping_add(3);
+            let [rlo, rhi] = ret_pc.to_le_bytes();
+            let sp_hi = 0x0100 | usize::from(self.sp);
+            let sp_lo = 0x0100 | usize::from(self.sp.wrapping_sub(1));
+            if self.aram[sp_hi] != rhi || self.aram[sp_lo] != rlo {
+                return false;
+            }
+            (
+                reg,
+                extra_reg,
+                usize::from(b[4] - 0xFD),
+                sub_cycles,
+                sub_offset,
+            )
+        } else {
+            return false;
+        };
+
+        let need = budget_cycles / loop_cycles;
+        if need == 0 {
+            return false;
+        }
+
+        self.sync_timers();
+        let timer = self.timers[timer_idx];
+        if timer.output != 0 {
+            return false;
+        }
+
+        let iters = if !timer.enabled {
+            need
+        } else {
+            let period = if timer_idx == 2 {
+                TIMER_PERIOD_FAST
+            } else {
+                TIMER_PERIOD_SLOW
+            };
+            let stage1_rem = period - timer.stage1_accum;
+            let diff = timer.target.wrapping_sub(timer.stage2);
+            let ticks_needed = if diff == 0 { 256u32 } else { u32::from(diff) };
+            let cycles_until_output = stage1_rem + (ticks_needed - 1) * period;
+            if cycles_until_output <= poll_offset {
+                return false;
+            }
+            let safe = 1 + (cycles_until_output - 1 - poll_offset) / loop_cycles;
+            need.min(safe)
+        };
+
+        match extra_reg {
+            0 => self.a = 0,
+            1 => self.y = 0,
+            2 => self.x = 0,
+            _ => {}
+        }
+        match reg {
+            0 => self.a = 0,
+            1 => self.y = 0,
+            _ => self.x = 0,
+        }
+        self.set_nz(0);
+        let elapsed = iters * loop_cycles;
+        self.cycle_accum += elapsed;
+        self.timer_pending += elapsed;
+        true
     }
 
     /// Generates one 32 kHz stereo `[left, right]` PCM sample pair while
     /// stepping the SPC700 at 1.024 MHz (32 cycles per DSP sample).
     #[inline]
     pub fn step_dsp_frame(&mut self) -> [i16; 2] {
-        while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
-            self.cycle_accum += self.step_instruction();
+        if self.idle_hint
+            && self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE
+            && !self.try_skip_idle_timer_poll(SPC_CYCLES_PER_DSP_SAMPLE - self.cycle_accum)
+        {
+            self.idle_hint = false;
         }
+        while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
+            let cycles = if self.stopped { 4 } else { self.execute_next() };
+            self.cycle_accum += cycles;
+            if self.timers_running() {
+                self.timer_pending += cycles;
+            }
+        }
+        self.sync_timers();
         self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
         self.dsp.step_sample(&mut self.aram)
     }
 
+    /// Generates `out.len()` native 32 kHz stereo samples using lazy S-DSP
+    /// batching (catching up the S-DSP in voice-major chunks of up to 64
+    /// samples on `$00F3` register accesses, sensitive ARAM writes, and chunk
+    /// boundaries — bit-identical to calling [`Spc700::step_dsp_frame`] in a
+    /// loop).
+    pub fn clock_native_samples(&mut self, out: &mut [[i16; 2]]) {
+        for chunk in out.chunks_mut(DSP_BATCH_MAX) {
+            let target = chunk.len() as u8;
+            self.dsp_batch_pos = 0;
+            self.dsp_batch_produced = 0;
+
+            while self.dsp_batch_pos < target {
+                if self.idle_hint {
+                    let rem_frames = u32::from(target - self.dsp_batch_pos);
+                    let budget = rem_frames * SPC_CYCLES_PER_DSP_SAMPLE;
+                    if self.cycle_accum < budget
+                        && self.try_skip_idle_timer_poll(budget - self.cycle_accum)
+                    {
+                        let adv = (self.cycle_accum >> 5).min(rem_frames);
+                        self.cycle_accum -= adv << 5;
+                        self.dsp_batch_pos += adv as u8;
+                        continue;
+                    }
+                    self.idle_hint = false;
+                }
+                while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
+                    let cycles = if self.stopped { 4 } else { self.execute_next() };
+                    self.cycle_accum += cycles;
+                    if self.timers_running() {
+                        self.timer_pending += cycles;
+                    }
+                    if self.idle_hint {
+                        break;
+                    }
+                }
+                if self.cycle_accum >= SPC_CYCLES_PER_DSP_SAMPLE {
+                    self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
+                    self.dsp_batch_pos += 1;
+                }
+            }
+
+            self.sync_timers();
+            self.flush_dsp_batch();
+            chunk.copy_from_slice(&self.dsp_batch_buf[..chunk.len()]);
+            self.dsp_batch_pos = 0;
+            self.dsp_batch_produced = 0;
+        }
+    }
+
     /// Generates one 32 kHz sample and returns `(per_voice_stereo, mixed_stereo)`.
     pub fn step_dsp_frame_voices(&mut self) -> ([[i16; 2]; 8], [i16; 2]) {
-        while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
-            self.cycle_accum += self.step_instruction();
+        if self.idle_hint
+            && self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE
+            && !self.try_skip_idle_timer_poll(SPC_CYCLES_PER_DSP_SAMPLE - self.cycle_accum)
+        {
+            self.idle_hint = false;
         }
+        while self.cycle_accum < SPC_CYCLES_PER_DSP_SAMPLE {
+            let cycles = if self.stopped { 4 } else { self.execute_next() };
+            self.cycle_accum += cycles;
+            if self.timers_running() {
+                self.timer_pending += cycles;
+            }
+        }
+        self.sync_timers();
         self.cycle_accum -= SPC_CYCLES_PER_DSP_SAMPLE;
         self.dsp.step_sample_voices(&mut self.aram)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn dp(&self, offset: u8) -> u16 {
-        let page = if (self.psw & FLAG_P) != 0 { 0x0100 } else { 0 };
-        page | u16::from(offset)
+        (u16::from(self.psw & FLAG_P) << 3) | u16::from(offset)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fetch_u8(&mut self) -> u8 {
-        let v = self.read(self.pc);
-        self.pc = self.pc.wrapping_add(1);
-        v
+        let pc = self.pc;
+        self.pc = pc.wrapping_add(1);
+        if pc < 0xFFC0 && (pc & 0xFFF0) != 0x00F0 {
+            self.aram[usize::from(pc)]
+        } else {
+            self.read_slow(pc)
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fetch_u16(&mut self) -> u16 {
         let lo = self.fetch_u8();
         let hi = self.fetch_u8();
         u16::from_le_bytes([lo, hi])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_u16_dp(&mut self, offset: u8) -> u16 {
         let lo = self.read(self.dp(offset));
         let hi = self.read(self.dp(offset.wrapping_add(1)));
         u16::from_le_bytes([lo, hi])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write_u16_dp(&mut self, offset: u8, val: u16) {
         let [lo, hi] = val.to_le_bytes();
         self.write(self.dp(offset), lo);
         self.write(self.dp(offset.wrapping_add(1)), hi);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_u16_abs(&mut self, addr: u16) -> u16 {
         let lo = self.read(addr);
         let hi = self.read(addr.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_u8(&mut self, val: u8) {
-        self.write(0x0100 | u16::from(self.sp), val);
+        self.aram[0x0100 | usize::from(self.sp)] = val;
         self.sp = self.sp.wrapping_sub(1);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pop_u8(&mut self) -> u8 {
         self.sp = self.sp.wrapping_add(1);
-        self.read(0x0100 | u16::from(self.sp))
+        self.aram[0x0100 | usize::from(self.sp)]
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_u16(&mut self, val: u16) {
         let [lo, hi] = val.to_le_bytes();
         self.push_u8(hi);
         self.push_u8(lo);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pop_u16(&mut self) -> u16 {
         let lo = self.pop_u8();
         let hi = self.pop_u8();
         u16::from_le_bytes([lo, hi])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn flag(&self, mask: u8) -> bool {
         (self.psw & mask) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_flag(&mut self, mask: u8, on: bool) {
         if on {
             self.psw |= mask;
@@ -422,19 +728,20 @@ impl Spc700 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_nz(&mut self, val: u8) {
-        self.set_flag(FLAG_N, (val & 0x80) != 0);
-        self.set_flag(FLAG_Z, val == 0);
+        self.psw =
+            (self.psw & !(FLAG_N | FLAG_Z)) | (val & FLAG_N) | if val == 0 { FLAG_Z } else { 0 };
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_nz16(&mut self, val: u16) {
-        self.set_flag(FLAG_N, (val & 0x8000) != 0);
-        self.set_flag(FLAG_Z, val == 0);
+        self.psw = (self.psw & !(FLAG_N | FLAG_Z))
+            | if (val & 0x8000) != 0 { FLAG_N } else { 0 }
+            | if val == 0 { FLAG_Z } else { 0 };
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn branch(&mut self, cond: bool, rel: i8) -> u32 {
         if cond {
             self.pc = self.pc.wrapping_add(rel as i16 as u16);

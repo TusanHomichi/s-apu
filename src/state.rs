@@ -7,17 +7,17 @@
 use core::fmt;
 
 use crate::SnesApu;
-use crate::dsp::{COUNTER_MODULO, EnvelopeMode, VOICE_COUNT};
+use crate::dsp::{BRR_RING_LEN, COUNTER_MODULO, EnvelopeMode, VOICE_COUNT};
 use crate::filter::{FilterState, OutputFilter};
 use crate::resample::{ResampleMode, Resampler};
 use crate::resample_sinc::SINC_TAPS;
 use crate::spc700::{ARAM_SIZE, SPC_CYCLES_PER_DSP_SAMPLE, TIMER_PERIOD_FAST, TIMER_PERIOD_SLOW};
 
 const MAGIC: [u8; 4] = *b"SAPU";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 /// Exact byte length of a serialized [`SnesApu`] snapshot.
-pub const STATE_SIZE: usize = 66_449;
+pub const STATE_SIZE: usize = 66_321;
 
 /// Error returned when saving to a wrong-sized slice or loading a corrupt
 /// snapshot.
@@ -204,7 +204,7 @@ pub(crate) fn save_into(apu: &SnesApu, out: &mut [u8]) -> Result<(), StateError>
     // ARAM: 65,536 bytes
     w.bytes(&cpu.aram);
 
-    // S-DSP: 688 bytes
+    // S-DSP: 560 bytes
     w.bytes(&dsp.regs);
     w.u8(dsp.kon_pending);
     w.bool(dsp.every_other_sample);
@@ -214,24 +214,24 @@ pub(crate) fn save_into(apu: &SnesApu, out: &mut [u8]) -> Result<(), StateError>
     w.i32(dsp.noise);
     w.u16(dsp.echo_pos);
     w.u16(dsp.echo_len);
-    for &v in &dsp.fir_l {
+    for &v in &dsp.fir_l[..8] {
         w.i32(v);
     }
-    for &v in &dsp.fir_r {
+    for &v in &dsp.fir_r[..8] {
         w.i32(v);
     }
     for voice in &dsp.voices {
         w.bool(voice.active);
         w.u8(voice.kon_delay);
         w.u16(voice.brr_addr);
-        for &s in &voice.block_buf {
+        w.u8(voice.brr_offset);
+        w.u8(voice.brr_pos);
+        for &s in &voice.brr_buf[..BRR_RING_LEN] {
             w.i16(s);
         }
-        w.u32(voice.sample_pos);
+        w.u16(voice.interp_pos);
         w.i32(voice.prev1);
         w.i32(voice.prev2);
-        w.bool(voice.last_loop);
-        w.bool(voice.last_end);
         w.u16(voice.env as u16);
         let mode_tag = match voice.env_mode {
             EnvelopeMode::Attack => 0,
@@ -367,15 +367,20 @@ fn validate(data: &[u8]) -> Result<(), StateError> {
         if r.u8() > 5 {
             return Err(StateError::InvalidData("voice.kon_delay"));
         }
-        r.skip(2 + 38); // brr_addr, block_buf
-        if r.u32() >= 0x1_0000 {
-            return Err(StateError::InvalidData("voice.sample_pos"));
+        r.skip(2); // brr_addr
+        if !matches!(r.u8(), 1 | 3 | 5 | 7) {
+            return Err(StateError::InvalidData("voice.brr_offset"));
+        }
+        if !matches!(r.u8(), 0 | 4 | 8) {
+            return Err(StateError::InvalidData("voice.brr_pos"));
+        }
+        r.skip(BRR_RING_LEN * 2); // brr_buf[0..12]
+        if r.u16() >= 0x4000 {
+            return Err(StateError::InvalidData("voice.interp_pos"));
         }
         if r.i32().unsigned_abs() > 32_768 || r.i32().unsigned_abs() > 32_768 {
             return Err(StateError::InvalidData("voice.prev"));
         }
-        let _ = r.bool("voice.last_loop")?;
-        let _ = r.bool("voice.last_end")?;
         if r.u16() > 0x7FF {
             return Err(StateError::InvalidData("voice.env"));
         }
@@ -439,6 +444,7 @@ pub(crate) fn load_into(apu: &mut SnesApu, data: &[u8]) -> Result<(), StateError
     cpu.cpu_in.copy_from_slice(r.slice(4));
     cpu.cpu_out.copy_from_slice(r.slice(4));
     cpu.cycle_accum = r.u32();
+    cpu.timer_pending = 0;
     for t in &mut cpu.timers {
         t.enabled = r.u8() != 0;
         t.target = r.u8();
@@ -459,24 +465,25 @@ pub(crate) fn load_into(apu: &mut SnesApu, data: &[u8]) -> Result<(), StateError
     dsp.noise = r.i32();
     dsp.echo_pos = r.u16();
     dsp.echo_len = r.u16();
-    for slot in &mut dsp.fir_l {
+    for slot in &mut dsp.fir_l[..8] {
         *slot = r.i32();
     }
-    for slot in &mut dsp.fir_r {
+    for slot in &mut dsp.fir_r[..8] {
         *slot = r.i32();
     }
     for voice in &mut dsp.voices {
         voice.active = r.u8() != 0;
         voice.kon_delay = r.u8();
         voice.brr_addr = r.u16();
-        for s in &mut voice.block_buf {
+        voice.brr_offset = r.u8();
+        voice.brr_pos = r.u8();
+        for s in &mut voice.brr_buf[..BRR_RING_LEN] {
             *s = r.i16();
         }
-        voice.sample_pos = r.u32();
+        voice.mirror_brr_ring();
+        voice.interp_pos = r.u16();
         voice.prev1 = r.i32();
         voice.prev2 = r.i32();
-        voice.last_loop = r.u8() != 0;
-        voice.last_end = r.u8() != 0;
         voice.env = i32::from(r.u16());
         voice.env_mode = match r.u8() {
             0 => EnvelopeMode::Attack,
@@ -486,6 +493,7 @@ pub(crate) fn load_into(apu: &mut SnesApu, data: &[u8]) -> Result<(), StateError
         };
         r.skip(1);
     }
+    dsp.rebuild_caches();
 
     let rmode = match r.u8() {
         0 => ResampleMode::BandLimited,

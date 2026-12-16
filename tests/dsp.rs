@@ -48,9 +48,11 @@ fn brr_decoder_handles_all_four_filters_and_shift_above_12() {
 fn kon_enforces_5_sample_startup_mute_delay_and_kof_keeps_endx_live() {
     let mut aram = [0u8; 65_536];
     aram[0x1E00..0x1E04].copy_from_slice(&[0x00, 0x20, 0x00, 0x20]);
-    // Non-looping 16-sample full-scale BRR block at $2000 (end=1, loop=0).
-    aram[0x2000] = (12 << 4) | 0x01;
+    // Non-looping 2-block (32-sample) full-scale BRR waveform at $2000..$2012.
+    aram[0x2000] = 12 << 4;
     aram[0x2001..0x2009].fill(0x77);
+    aram[0x2009] = (12 << 4) | 0x01; // end=1, loop=0 on block 1
+    aram[0x200A..0x2012].fill(0x77);
 
     let mut dsp = Dsp::new();
     dsp.write_reg(0x5D, 0x1E);
@@ -94,6 +96,33 @@ fn kon_enforces_5_sample_startup_mute_delay_and_kof_keeps_endx_live() {
     // Writing anything to ENDX clears all flags.
     dsp.write_reg(0x7C, 0xFF);
     assert_eq!(dsp.read_reg(0x7C), 0);
+}
+
+#[test]
+fn single_block_non_looping_brr_is_silenced_during_kon_prefetch() {
+    let mut aram = [0u8; 65_536];
+    aram[0x1E00..0x1E04].copy_from_slice(&[0x00, 0x20, 0x00, 0x20]);
+    // Single-block non-looping BRR (end=1, loop=0) at $2000.
+    aram[0x2000] = (12 << 4) | 0x01;
+    aram[0x2001..0x2009].fill(0x77);
+
+    let mut dsp = Dsp::new();
+    dsp.write_reg(0x5D, 0x1E);
+    dsp.write_reg(0x0C, 0x7F);
+    dsp.write_reg(0x1C, 0x7F);
+    dsp.write_reg(0x6C, 0x20);
+    dsp.write_reg(0x00, 0x7F);
+    dsp.write_reg(0x01, 0x7F);
+    dsp.write_reg(0x03, 0x10);
+    dsp.write_reg(0x05, 0x00);
+    dsp.write_reg(0x07, 0x7F);
+    dsp.write_reg(0x4C, 0x01);
+
+    for _ in 0..16 {
+        assert_eq!(dsp.step_sample(&mut aram), [0, 0]);
+    }
+    assert_eq!(dsp.voice_env_mode(0), EnvelopeMode::Release);
+    assert_eq!(dsp.read_reg(0x7C) & 0x01, 0x01);
 }
 
 #[test]
@@ -232,4 +261,61 @@ fn voice_muting_silences_output_and_persists_across_reset() {
     dsp.set_voice_mute_mask(0x55);
     dsp.reset();
     assert_eq!(dsp.voice_mute_mask(), 0x55);
+}
+
+#[test]
+fn voice_major_batch_step_samples_is_bit_exact_to_scalar_step_sample() {
+    let mut aram_a = [0u8; 65_536];
+    aram_a[0x1E00..0x1E04].copy_from_slice(&[0x00, 0x20, 0x00, 0x20]);
+    aram_a[0x1E04..0x1E08].copy_from_slice(&[0x10, 0x20, 0x10, 0x20]);
+    // Looping sample 0 at $2000
+    aram_a[0x2000] = (11 << 4) | 0x03;
+    aram_a[0x2001..0x2009].copy_from_slice(&[0x24, 0x67, 0x76, 0x42, 0xEC, 0xA9, 0x9A, 0xCE]);
+    // 2-block non-looping sample 1 at $2010..$2022 (triggers ENDX mid-batch)
+    aram_a[0x2010] = 10 << 4;
+    aram_a[0x2011..0x2019].fill(0x55);
+    aram_a[0x2019] = (10 << 4) | 0x01;
+    aram_a[0x201A..0x2022].fill(0x33);
+
+    let mut dsp_a = Dsp::new();
+    dsp_a.write_reg(0x5D, 0x1E);
+    dsp_a.write_reg(0x0C, 0x7F);
+    dsp_a.write_reg(0x1C, 0x7F);
+    dsp_a.write_reg(0x2C, 0x30);
+    dsp_a.write_reg(0x3C, -0x28i8 as u8);
+    dsp_a.write_reg(0x6D, 0xA0);
+    dsp_a.write_reg(0x7D, 0x02);
+    dsp_a.write_reg(0x0D, 0x38);
+    for tap in 0..8u8 {
+        dsp_a.write_reg(tap * 0x10 + 0x0F, 15);
+    }
+    dsp_a.write_reg(0x4D, 0xFF);
+    dsp_a.write_reg(0x3D, 0x80); // Noise on voice 7
+    dsp_a.write_reg(0x6C, 0x18); // Echo writes on, noise rate 24
+    for v in 0..8u8 {
+        let b = v * 0x10;
+        dsp_a.write_reg(b, 0x40);
+        dsp_a.write_reg(b + 1, 0x38);
+        dsp_a.write_reg(b + 2, 0x20 + v * 19);
+        dsp_a.write_reg(b + 3, 0x09 + v);
+        dsp_a.write_reg(b + 4, u8::from(v == 1));
+        dsp_a.write_reg(b + 5, if v % 2 == 0 { 0xEC } else { 0x00 });
+        dsp_a.write_reg(b + 6, 0x99);
+        dsp_a.write_reg(b + 7, 0xB8);
+    }
+    dsp_a.write_reg(0x4C, 0xFF);
+
+    let mut dsp_b = dsp_a.clone();
+    let mut aram_b = aram_a;
+
+    let mut scalar = vec![[0i16; 2]; 512];
+    for slot in &mut scalar {
+        *slot = dsp_a.step_sample(&mut aram_a);
+    }
+    let mut batched = vec![[0i16; 2]; 512];
+    dsp_b.step_samples(&mut aram_b, &mut batched);
+
+    assert_eq!(batched, scalar);
+    assert_eq!(dsp_b.regs(), dsp_a.regs());
+    assert_eq!(aram_b, aram_a);
 }

@@ -27,7 +27,7 @@ git clone https://github.com/TusanHomichi/snes-apu.git
 cd snes-apu
 cargo run --release --example tone -- tone.wav
 cargo run --release --example spc -- track.spc track.wav
-cargo run --release --example bench
+cargo run --release --example bench -- [track.spc ...]
 ```
 
 Both `tone` and `spc` create a new WAV file and refuse to overwrite an
@@ -88,14 +88,21 @@ assert!(frames.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
   timer gating, write-only `$F1` CONTROL, ARAM write-through on I/O ports,
   three hardware timers (8 kHz / 8 kHz / 64 kHz with target `0` = `256`),
   and a 64-byte clean-room `$AA/$BB/$CC` IPL boot ROM overlay.
-- **S-DSP:** 8 voices, 9-byte BRR decoding (filters 0–3, shift >12 clamp,
-  signed 15-bit wrap), 512-entry 11-bit Gaussian interpolation with hardware
-  15-bit intermediate wrap, `0x7800` global rate counter, ADSR and all 5
-  GAIN modes, 2-sample `KON`/`KOF` polling with 5-sample `KON` startup mute
-  delay, continuous BRR/pitch advancement in `Release` for accurate `ENDX`,
-  15-bit LFSR noise (`NON`), `>> 5` pitch modulation (`PMON`, 14-bit clamp,
-  disabled on voice 0), per-voice accumulator clipping, and the 8-tap FIR
-  echo filter with hardware 16-bit wrapping on taps 0–6 and clamping on tap 7.
+- **S-DSP:** 8 voices, 4-sample BRR group decoding into a 12-sample circular
+  ring buffer (filters 0–3, shift >12 clamp, signed 15-bit wrap, hardware
+  1-block non-looping `KON` silence), pre-packed 512-entry 11-bit Gaussian
+  interpolation with hardware 15-bit intermediate wrap, zero-division `0x7800`
+  global rate counter, ADSR and all 5 GAIN modes, `T29` end-of-sample
+  2-sample `KON`/`KOF` polling with 5-sample `KON` startup prefetch and mute,
+  continuous BRR/pitch advancement in `Release` for accurate `ENDX`, 15-bit
+  LFSR noise (`NON`), `>> 5` pitch modulation (`PMON`, 14-bit clamp, disabled
+  on voice 0), per-voice accumulator clipping, and the 8-tap FIR echo filter
+  with hardware 16-bit wrapping on taps 0–6 and clamping on tap 7.
+- **Performance & efficiency:** Lazy S-DSP catch-up with 64-sample voice-major
+  batching (`Dsp::step_samples`), exact cycle-safe timer-poll idle
+  fast-forward, lazy power-of-two timer syncing, exact 3:2 48 kHz polyphase
+  sinc kernels with 4-lane SIMD-friendly accumulation, 1:1 native 32 kHz
+  pass-through, and compact `66,321`-byte atomic save states.
 
 ## Contribute
 

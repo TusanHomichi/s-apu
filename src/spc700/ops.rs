@@ -3,8 +3,150 @@ use super::{FLAG_B, FLAG_C, FLAG_H, FLAG_I, FLAG_N, FLAG_P, FLAG_V, FLAG_Z, Spc7
 
 impl Spc700 {
     /// Decodes and executes the next SPC700 instruction, returning its cycle cost.
+    #[inline]
     pub(crate) fn execute_next(&mut self) -> u32 {
         let opcode = self.fetch_u8();
+
+        // Fast-path hot switch for the most frequent SPC700 opcodes (moves,
+        // branches, calls/returns, and counter loops), avoiding a second-level
+        // column dispatch call while keeping `execute_next` compact in L1 I-cache.
+        match opcode {
+            0xE4 => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.a = self.read(addr);
+                self.set_nz(self.a);
+                return 3;
+            }
+            0xEB => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.y = self.read(addr);
+                self.set_nz(self.y);
+                return 3;
+            }
+            0xF8 => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.x = self.read(addr);
+                self.set_nz(self.x);
+                return 3;
+            }
+            0xC4 => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.write(addr, self.a);
+                return 4;
+            }
+            0xCB => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.write(addr, self.y);
+                return 4;
+            }
+            0xD8 => {
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.write(addr, self.x);
+                return 4;
+            }
+            0xE8 => {
+                self.a = self.fetch_u8();
+                self.set_nz(self.a);
+                return 2;
+            }
+            0x8D => {
+                self.y = self.fetch_u8();
+                self.set_nz(self.y);
+                return 2;
+            }
+            0xCD => {
+                self.x = self.fetch_u8();
+                self.set_nz(self.x);
+                return 2;
+            }
+            0x8F => {
+                let imm = self.fetch_u8();
+                let off = self.fetch_u8();
+                let addr = self.dp(off);
+                self.write(addr, imm);
+                return 5;
+            }
+            0xF0 => {
+                let rel = self.fetch_u8() as i8;
+                if self.flag(FLAG_Z) {
+                    self.pc = self.pc.wrapping_add(rel as i16 as u16);
+                    if matches!(rel, -4 | -5 | -7) {
+                        self.idle_hint = true;
+                    }
+                    return 4;
+                }
+                return 2;
+            }
+            0xD0 => {
+                let rel = self.fetch_u8() as i8;
+                return self.branch(!self.flag(FLAG_Z), rel);
+            }
+            0x90 => {
+                let rel = self.fetch_u8() as i8;
+                return self.branch(!self.flag(FLAG_C), rel);
+            }
+            0xB0 => {
+                let rel = self.fetch_u8() as i8;
+                return self.branch(self.flag(FLAG_C), rel);
+            }
+            0x10 => {
+                let rel = self.fetch_u8() as i8;
+                return self.branch(!self.flag(FLAG_N), rel);
+            }
+            0x30 => {
+                let rel = self.fetch_u8() as i8;
+                return self.branch(self.flag(FLAG_N), rel);
+            }
+            0x2F => {
+                let rel = self.fetch_u8() as i8;
+                self.pc = self.pc.wrapping_add(rel as i16 as u16);
+                return 4;
+            }
+            0x3F => {
+                let target = self.fetch_u16();
+                let pc = self.pc;
+                self.push_u16(pc);
+                self.pc = target;
+                return 8;
+            }
+            0x6F => {
+                self.pc = self.pop_u16();
+                return 5;
+            }
+            0x5F => {
+                self.pc = self.fetch_u16();
+                return 3;
+            }
+            0x68 => {
+                let imm = self.fetch_u8();
+                self.cmp_u8(self.a, imm);
+                return 2;
+            }
+            0x64 => {
+                let off = self.fetch_u8();
+                let val = self.read(self.dp(off));
+                self.cmp_u8(self.a, val);
+                return 3;
+            }
+            0xFE => {
+                let rel = self.fetch_u8() as i8;
+                self.y = self.y.wrapping_sub(1);
+                return if self.y != 0 {
+                    self.pc = self.pc.wrapping_add(rel as i16 as u16);
+                    6
+                } else {
+                    4
+                };
+            }
+            _ => {}
+        }
+
         let col = opcode & 0x0F;
 
         match col {

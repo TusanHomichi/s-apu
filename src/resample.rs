@@ -1,10 +1,49 @@
 //! Exact-fraction stereo resampling from the S-DSP native 32 kHz rate to any
 //! host output sample rate (`#![no_std]`, zero heap allocation).
 
-use crate::dsp::DSP_SAMPLE_RATE;
-use crate::resample_sinc::{SINC_PHASES, SINC_TABLE, SINC_TAPS};
+use crate::dsp::{DSP_BATCH_MAX, DSP_SAMPLE_RATE};
+use crate::resample_sinc::{SINC_48K, SINC_PHASES, SINC_TABLE, SINC_TAPS};
 
 const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
+
+/// Zero-allocation stack buffer that pulls exact native 32 kHz chunks from
+/// `fill_native` (`clock_native_samples`) without ever over-advancing past the
+/// exact sample count needed for the current output slice.
+struct NativeBatcher<F> {
+    fill: F,
+    buf: [[i16; 2]; DSP_BATCH_MAX],
+    pos: usize,
+    len: usize,
+    remaining: usize,
+}
+
+impl<F: FnMut(&mut [[i16; 2]])> NativeBatcher<F> {
+    #[inline]
+    fn new(fill: F, total_needed: usize) -> Self {
+        Self {
+            fill,
+            buf: [[0; 2]; DSP_BATCH_MAX],
+            pos: 0,
+            len: 0,
+            remaining: total_needed,
+        }
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> [i16; 2] {
+        if self.pos == self.len {
+            let take = self.remaining.min(DSP_BATCH_MAX);
+            debug_assert!(take > 0);
+            (self.fill)(&mut self.buf[..take]);
+            self.pos = 0;
+            self.len = take;
+            self.remaining -= take;
+        }
+        let s = self.buf[self.pos];
+        self.pos += 1;
+        s
+    }
+}
 
 /// Resampling quality mode for [`crate::SnesApu::render_stereo_f32`],
 /// [`crate::SnesApu::render_stereo_i16`], [`crate::SnesApu::mix_stereo_f32`],
@@ -79,7 +118,7 @@ impl Resampler {
         self.write_pos = ((pos + 1) & (SINC_TAPS - 1)) as u8;
     }
 
-    fn prepare(&mut self, rate_hz: u32, mut next_native: impl FnMut() -> [i16; 2]) {
+    fn prepare(&mut self, rate_hz: u32, mut fill_native: impl FnMut(&mut [[i16; 2]])) {
         assert!(rate_hz > 0, "the output sample rate must be positive");
         if !self.primed {
             self.primed = true;
@@ -88,20 +127,20 @@ impl Resampler {
             self.write_pos = 0;
             match self.mode {
                 ResampleMode::Linear => {
-                    let s0 = next_native();
-                    let s1 = next_native();
-                    self.push_sample(s0);
-                    self.push_sample(s1);
+                    let mut init = [[0i16; 2]; 2];
+                    fill_native(&mut init);
+                    self.push_sample(init[0]);
+                    self.push_sample(init[1]);
                 }
                 ResampleMode::BandLimited => {
                     // Fill first half with initial sample so steady DC starts cleanly,
                     // then prime the causal lookahead half.
-                    let first = next_native();
+                    let mut init = [[0i16; 2]; SINC_TAPS / 2 + 1];
+                    fill_native(&mut init);
                     for _ in 0..(SINC_TAPS / 2) {
-                        self.push_sample(first);
+                        self.push_sample(init[0]);
                     }
-                    for _ in 0..(SINC_TAPS / 2) {
-                        let s = next_native();
+                    for &s in &init[1..] {
                         self.push_sample(s);
                     }
                 }
@@ -115,6 +154,12 @@ impl Resampler {
     }
 
     #[inline]
+    fn exact_native_needed(&self, rate_hz: u32, out_frames: usize) -> usize {
+        ((u128::from(self.phase_num) + u128::from(out_frames as u64) * u128::from(DSP_SAMPLE_RATE))
+            / u128::from(rate_hz)) as usize
+    }
+
+    #[inline]
     fn sample_linear(&self, frac: f32) -> [f32; 2] {
         let newest = (usize::from(self.write_pos) + SINC_TAPS - 1) & (SINC_TAPS - 1);
         let prev = (newest + SINC_TAPS - 1) & (SINC_TAPS - 1);
@@ -123,6 +168,52 @@ impl Resampler {
             self.ring_l[prev] * inv + self.ring_l[newest] * frac,
             self.ring_r[prev] * inv + self.ring_r[newest] * frac,
         ]
+    }
+
+    #[inline(always)]
+    fn sample_sinc_kernel(&self, kernel: &[f32; SINC_TAPS]) -> [f32; 2] {
+        let start = usize::from(self.write_pos) & (SINC_TAPS - 1);
+        let sl = &self.ring_l[start..start + SINC_TAPS];
+        let sr = &self.ring_r[start..start + SINC_TAPS];
+
+        // 4 independent lanes allow LLVM to emit packed SIMD multiply-add
+        // without violating strict IEEE-754 non-associativity.
+        let mut l = [0.0_f32; 4];
+        let mut r = [0.0_f32; 4];
+        let mut i = 0usize;
+        while i < SINC_TAPS {
+            for lane in 0..4 {
+                let w = kernel[i + lane];
+                l[lane] += sl[i + lane] * w;
+                r[lane] += sr[i + lane] * w;
+            }
+            i += 4;
+        }
+        [(l[0] + l[1]) + (l[2] + l[3]), (r[0] + r[1]) + (r[2] + r[3])]
+    }
+
+    #[inline(always)]
+    fn is_exact_48k_polyphase(&self, rate_hz: u32) -> bool {
+        rate_hz == 48_000
+            && (self.phase_num == 0 || self.phase_num == 16_000 || self.phase_num == 32_000)
+    }
+
+    /// Steps one 48 kHz output frame using the exact 3:2 polyphase sinc kernel
+    /// (`phase_num` cycles `0 -> 32_000 -> 16_000 -> 0`).
+    #[inline(always)]
+    fn step_sinc_48k(&mut self, next_native: &mut impl FnMut() -> [i16; 2]) -> [f32; 2] {
+        let (kernel_idx, next_phase, push) = match self.phase_num {
+            0 => (0usize, 32_000u64, false),
+            16_000 => (1, 0, true),
+            _ => (2, 16_000, true), // 32_000
+        };
+        let out = self.sample_sinc_kernel(&SINC_48K[kernel_idx]);
+        self.phase_num = next_phase;
+        if push {
+            let s = next_native();
+            self.push_sample(s);
+        }
+        out
     }
 
     #[inline]
@@ -138,14 +229,18 @@ impl Resampler {
         let sl = &self.ring_l[start..start + SINC_TAPS];
         let sr = &self.ring_r[start..start + SINC_TAPS];
 
-        let mut acc_l = 0.0_f32;
-        let mut acc_r = 0.0_f32;
-        for i in 0..SINC_TAPS {
-            let w = k0[i] * inv_sub + k1[i] * sub;
-            acc_l += sl[i] * w;
-            acc_r += sr[i] * w;
+        let mut l = [0.0_f32; 4];
+        let mut r = [0.0_f32; 4];
+        let mut i = 0usize;
+        while i < SINC_TAPS {
+            for lane in 0..4 {
+                let w = k0[i + lane] * inv_sub + k1[i + lane] * sub;
+                l[lane] += sl[i + lane] * w;
+                r[lane] += sr[i + lane] * w;
+            }
+            i += 4;
         }
-        [acc_l, acc_r]
+        [(l[0] + l[1]) + (l[2] + l[3]), (r[0] + r[1]) + (r[2] + r[3])]
     }
 
     #[inline]
@@ -162,24 +257,36 @@ impl Resampler {
         &mut self,
         rate_hz: u32,
         out: &mut [[f32; 2]],
-        mut next_native: impl FnMut() -> [i16; 2],
+        mut fill_native: impl FnMut(&mut [[i16; 2]]),
     ) {
         if out.is_empty() {
             return;
         }
         if rate_hz == DSP_SAMPLE_RATE && !self.primed && self.mode == ResampleMode::Linear {
             // Exact 1:1 native 32 kHz pass-through with zero latency!
-            for frame in out {
-                let [l, r] = next_native();
-                *frame = [f32::from(l) * INV_I16_SCALE, f32::from(r) * INV_I16_SCALE];
+            let mut buf = [[0i16; 2]; DSP_BATCH_MAX];
+            for chunk in out.chunks_mut(DSP_BATCH_MAX) {
+                let n = chunk.len();
+                fill_native(&mut buf[..n]);
+                for (dst, &[l, r]) in chunk.iter_mut().zip(&buf[..n]) {
+                    *dst = [f32::from(l) * INV_I16_SCALE, f32::from(r) * INV_I16_SCALE];
+                }
             }
             return;
         }
-        self.prepare(rate_hz, &mut next_native);
+        self.prepare(rate_hz, &mut fill_native);
+        let needed = self.exact_native_needed(rate_hz, out.len());
+        let mut batch = NativeBatcher::new(fill_native, needed);
+        let mut next_native = || batch.next();
         let step = u64::from(DSP_SAMPLE_RATE);
         let denom = u64::from(rate_hz);
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
+            ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
+                for frame in out {
+                    *frame = self.step_sinc_48k(&mut next_native);
+                }
+            }
             ResampleMode::BandLimited => {
                 for frame in out {
                     let frac = (self.phase_num as f64 * inv_denom) as f32;
@@ -202,17 +309,41 @@ impl Resampler {
         rate_hz: u32,
         gain: f32,
         out: &mut [[f32; 2]],
-        mut next_native: impl FnMut() -> [i16; 2],
+        mut fill_native: impl FnMut(&mut [[i16; 2]]),
         mut post: impl FnMut([f32; 2]) -> [f32; 2],
     ) {
         if out.is_empty() {
             return;
         }
-        self.prepare(rate_hz, &mut next_native);
+        if rate_hz == DSP_SAMPLE_RATE && !self.primed && self.mode == ResampleMode::Linear {
+            let mut buf = [[0i16; 2]; DSP_BATCH_MAX];
+            for chunk in out.chunks_mut(DSP_BATCH_MAX) {
+                let n = chunk.len();
+                fill_native(&mut buf[..n]);
+                for (dst, &[l, r]) in chunk.iter_mut().zip(&buf[..n]) {
+                    let [fl, fr] =
+                        post([f32::from(l) * INV_I16_SCALE, f32::from(r) * INV_I16_SCALE]);
+                    dst[0] += fl * gain;
+                    dst[1] += fr * gain;
+                }
+            }
+            return;
+        }
+        self.prepare(rate_hz, &mut fill_native);
+        let needed = self.exact_native_needed(rate_hz, out.len());
+        let mut batch = NativeBatcher::new(fill_native, needed);
+        let mut next_native = || batch.next();
         let step = u64::from(DSP_SAMPLE_RATE);
         let denom = u64::from(rate_hz);
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
+            ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
+                for frame in out {
+                    let [l, r] = post(self.step_sinc_48k(&mut next_native));
+                    frame[0] += l * gain;
+                    frame[1] += r * gain;
+                }
+            }
             ResampleMode::BandLimited => {
                 for frame in out {
                     let frac = (self.phase_num as f64 * inv_denom) as f32;
@@ -238,17 +369,39 @@ impl Resampler {
         &mut self,
         rate_hz: u32,
         out: &mut [[i16; 2]],
-        mut next_native: impl FnMut() -> [i16; 2],
+        mut fill_native: impl FnMut(&mut [[i16; 2]]),
         mut post: impl FnMut([f32; 2]) -> [f32; 2],
     ) {
         if out.is_empty() {
             return;
         }
-        self.prepare(rate_hz, &mut next_native);
+        if rate_hz == DSP_SAMPLE_RATE && !self.primed && self.mode == ResampleMode::Linear {
+            let mut buf = [[0i16; 2]; DSP_BATCH_MAX];
+            for chunk in out.chunks_mut(DSP_BATCH_MAX) {
+                let n = chunk.len();
+                fill_native(&mut buf[..n]);
+                for (dst, &[l, r]) in chunk.iter_mut().zip(&buf[..n]) {
+                    let [fl, fr] =
+                        post([f32::from(l) * INV_I16_SCALE, f32::from(r) * INV_I16_SCALE]);
+                    *dst = [f32_to_i16(fl), f32_to_i16(fr)];
+                }
+            }
+            return;
+        }
+        self.prepare(rate_hz, &mut fill_native);
+        let needed = self.exact_native_needed(rate_hz, out.len());
+        let mut batch = NativeBatcher::new(fill_native, needed);
+        let mut next_native = || batch.next();
         let step = u64::from(DSP_SAMPLE_RATE);
         let denom = u64::from(rate_hz);
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
+            ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
+                for frame in out {
+                    let [l, r] = post(self.step_sinc_48k(&mut next_native));
+                    *frame = [f32_to_i16(l), f32_to_i16(r)];
+                }
+            }
             ResampleMode::BandLimited => {
                 for frame in out {
                     let frac = (self.phase_num as f64 * inv_denom) as f32;
@@ -273,17 +426,41 @@ impl Resampler {
         rate_hz: u32,
         gain: f32,
         out: &mut [[i16; 2]],
-        mut next_native: impl FnMut() -> [i16; 2],
+        mut fill_native: impl FnMut(&mut [[i16; 2]]),
         mut post: impl FnMut([f32; 2]) -> [f32; 2],
     ) {
         if out.is_empty() {
             return;
         }
-        self.prepare(rate_hz, &mut next_native);
+        if rate_hz == DSP_SAMPLE_RATE && !self.primed && self.mode == ResampleMode::Linear {
+            let mut buf = [[0i16; 2]; DSP_BATCH_MAX];
+            for chunk in out.chunks_mut(DSP_BATCH_MAX) {
+                let n = chunk.len();
+                fill_native(&mut buf[..n]);
+                for (dst, &[l, r]) in chunk.iter_mut().zip(&buf[..n]) {
+                    let [fl, fr] =
+                        post([f32::from(l) * INV_I16_SCALE, f32::from(r) * INV_I16_SCALE]);
+                    dst[0] = dst[0].saturating_add(f32_to_i16(fl * gain));
+                    dst[1] = dst[1].saturating_add(f32_to_i16(fr * gain));
+                }
+            }
+            return;
+        }
+        self.prepare(rate_hz, &mut fill_native);
+        let needed = self.exact_native_needed(rate_hz, out.len());
+        let mut batch = NativeBatcher::new(fill_native, needed);
+        let mut next_native = || batch.next();
         let step = u64::from(DSP_SAMPLE_RATE);
         let denom = u64::from(rate_hz);
         let inv_denom = 1.0 / (denom as f64);
         match self.mode {
+            ResampleMode::BandLimited if self.is_exact_48k_polyphase(rate_hz) => {
+                for frame in out {
+                    let [l, r] = post(self.step_sinc_48k(&mut next_native));
+                    frame[0] = frame[0].saturating_add(f32_to_i16(l * gain));
+                    frame[1] = frame[1].saturating_add(f32_to_i16(r * gain));
+                }
+            }
             ResampleMode::BandLimited => {
                 for frame in out {
                     let frac = (self.phase_num as f64 * inv_denom) as f32;
