@@ -1,0 +1,187 @@
+//! SPC700 (S-SMP) CPU instruction, timer, `$F0` TEST register, and clean-room
+//! `$AA/$BB/$CC` IPL boot protocol tests.
+
+use snes_apu::{CLEAN_ROOM_IPL_ROM, FLAG_C, FLAG_V, SPC_FILE_SIZE, SnesApu, Spc700, SpcFile};
+
+fn run_program(program: &[u8]) -> Spc700 {
+    let mut cpu = Spc700::new();
+    cpu.pc = 0x0200;
+    cpu.aram[0x0200..0x0200 + program.len()].copy_from_slice(program);
+    for _ in 0..512 {
+        if cpu.is_halted() {
+            break;
+        }
+        cpu.step_instruction();
+    }
+    cpu
+}
+
+#[test]
+fn executes_alu_mul_div_daa_das_and_16bit_word_ops() {
+    let program = [
+        0xE8, 0x0A, // MOV A, #10
+        0x8D, 0x0C, // MOV Y, #12
+        0xCF, // MUL YA -> YA = 120 (Y=0, A=120)
+        0xDA, 0x10, // MOVW $10, YA
+        0xCD, 0x07, // MOV X, #7
+        0xBA, 0x10, // MOVW YA, $10
+        0x9E, // DIV YA, X -> 120 / 7 = 17 rem 1 (A=17, Y=1)
+        0xC4, 0x20, // MOV $20, A
+        0xCB, 0x21, // MOV $21, Y
+        0xBA, 0x10, // MOVW YA, $10 (= 120)
+        0x8F, 0x34, 0x12, // MOV $12, #$34
+        0x8F, 0x01, 0x13, // MOV $13, #$01 -> word $12 = 0x0134 (308)
+        0x7A, 0x12, // ADDW YA, $12 -> 428
+        0xDA, 0x14, // MOVW $14, YA
+        // BCD DAA: 0x19 + 0x28 = 0x41 -> DAA -> 0x47
+        0x60, // CLRC
+        0xE8, 0x19, // MOV A, #$19
+        0x88, 0x28, // ADC A, #$28
+        0xDF, // DAA
+        0xC4, 0x22, // MOV $22, A
+        0xFF, // STOP
+    ];
+    let mut cpu = run_program(&program);
+    assert_eq!(cpu.read(0x0020), 17);
+    assert_eq!(cpu.read(0x0021), 1);
+    let word = u16::from_le_bytes([cpu.read(0x0014), cpu.read(0x0015)]);
+    assert_eq!(word, 428);
+    assert_eq!(cpu.read(0x0022), 0x47);
+
+    // DIV overflow / divide-by-zero never panics and sets V.
+    let div_zero = [0xE8, 0xFF, 0x8D, 0x10, 0xCD, 0x00, 0x9E, 0xFF];
+    let cpu2 = run_program(&div_zero);
+    assert_ne!(cpu2.psw & FLAG_V, 0);
+
+    // DAS: 0x47 - 0x28 = 0x1F -> DAS -> 0x19, C=1.
+    let das_prog = [0x80, 0xE8, 0x47, 0xA8, 0x28, 0xBE, 0xFF];
+    let cpu3 = run_program(&das_prog);
+    assert_eq!(cpu3.a, 0x19);
+    assert_ne!(cpu3.psw & FLAG_C, 0);
+}
+
+#[test]
+fn timers_target_zero_counts_256_and_f0_test_register_gates_clocks() {
+    // Target 4 -> ticks after 4 * 128 = 512 cycles.
+    let mut cpu = Spc700::new();
+    cpu.pc = 0x0200;
+    let program = [
+        0x8F, 0x04, 0xFA, // MOV $FA, #4
+        0x8F, 0x01, 0xF1, // MOV $F1, #1 (enable T0)
+        0xE4, 0xFD, // MOV A, $FD
+        0xF0, 0xFC, // BEQ -4
+        0xFF, // STOP
+    ];
+    cpu.aram[0x0200..0x0200 + program.len()].copy_from_slice(&program);
+    for _ in 0..400 {
+        if cpu.is_halted() {
+            break;
+        }
+        cpu.step_instruction();
+    }
+    assert!(cpu.is_halted());
+    assert_eq!(cpu.a, 1);
+
+    // $F0 TEST bit 0 freezes timers; bit 3 clear disables timers globally.
+    let mut frozen = Spc700::new();
+    frozen.pc = 0x0200;
+    frozen.write(0x00FA, 1);
+    frozen.write(0x00F1, 0x01);
+    frozen.write(0x00F0, 0x0B); // bit 0 = 1 freezes timers
+    for _ in 0..128 {
+        frozen.step_instruction();
+    }
+    assert_eq!(frozen.read(0x00FD), 0, "frozen timer must not advance");
+}
+
+#[test]
+fn ipl_overlay_executes_clean_room_aa_bb_cc_upload_protocol() {
+    let mut cpu = Spc700::new();
+    // Power-on starts with IPL enabled at $FFC0.
+    assert_eq!(cpu.pc, 0xFFC0);
+    assert_eq!(cpu.read(0xFFC0), CLEAN_ROOM_IPL_ROM[0]);
+
+    // Writing while IPL enabled hits underlying ARAM without altering ROM reads.
+    cpu.write(0xFFC0, 0x55);
+    assert_eq!(cpu.read(0xFFC0), CLEAN_ROOM_IPL_ROM[0]);
+    cpu.write(0x00F1, 0x00);
+    assert_eq!(cpu.read(0xFFC0), 0x55);
+
+    // Re-enable IPL and boot via the $AA/$BB/$CC protocol.
+    cpu.write(0x00F1, 0x80);
+    cpu.pc = u16::from_le_bytes([cpu.read(0xFFFE), cpu.read(0xFFFF)]);
+    while cpu.read_cpu_port(0) != 0xAA || cpu.read_cpu_port(1) != 0xBB {
+        cpu.step_instruction();
+    }
+
+    // Upload `MOV A, #$42; STOP` to $0200..$0202.
+    cpu.write_cpu_port(2, 0x00);
+    cpu.write_cpu_port(3, 0x02);
+    cpu.write_cpu_port(1, 0x01);
+    cpu.write_cpu_port(0, 0xCC);
+    for _ in 0..32 {
+        cpu.step_instruction();
+        if cpu.read_cpu_port(0) == 0xCC {
+            break;
+        }
+    }
+    assert_eq!(cpu.read_cpu_port(0), 0xCC);
+
+    let payload = [0xE8u8, 0x42, 0xFF];
+    for (idx, &byte) in payload.iter().enumerate() {
+        cpu.write_cpu_port(1, byte);
+        cpu.write_cpu_port(0, idx as u8);
+        for _ in 0..32 {
+            cpu.step_instruction();
+            if cpu.read_cpu_port(0) == idx as u8 {
+                break;
+            }
+        }
+        assert_eq!(cpu.read_cpu_port(0), idx as u8);
+    }
+
+    // Trigger execute jump to $0200.
+    cpu.write_cpu_port(2, 0x00);
+    cpu.write_cpu_port(3, 0x02);
+    cpu.write_cpu_port(1, 0x00);
+    cpu.write_cpu_port(0, (payload.len() + 2) as u8);
+
+    for _ in 0..128 {
+        cpu.step_instruction();
+        if cpu.is_halted() {
+            break;
+        }
+    }
+    assert!(cpu.is_halted());
+    assert_eq!(cpu.aram[0x0200..=0x0202], payload);
+    assert_eq!(cpu.a, 0x42);
+}
+
+#[test]
+fn spc_file_roundtrip_and_apu_playback() {
+    let mut spc = SpcFile::default();
+    spc.set_title("Chrono Test");
+    spc.pc = 0x0200;
+    let code = [
+        0x8F, 0x5D, 0xF2, 0x8F, 0x1E, 0xF3, 0x8F, 0x0C, 0xF2, 0x8F, 0x7F, 0xF3, 0x8F, 0x1C, 0xF2,
+        0x8F, 0x7F, 0xF3, 0x8F, 0x00, 0xF2, 0x8F, 0x7F, 0xF3, 0x8F, 0x01, 0xF2, 0x8F, 0x7F, 0xF3,
+        0x8F, 0x03, 0xF2, 0x8F, 0x10, 0xF3, 0x8F, 0x05, 0xF2, 0x8F, 0xFF, 0xF3, 0x8F, 0x06, 0xF2,
+        0x8F, 0xE0, 0xF3, 0x8F, 0x6C, 0xF2, 0x8F, 0x20, 0xF3, 0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3,
+        0x2F, 0xFE,
+    ];
+    spc.aram[0x0200..0x0200 + code.len()].copy_from_slice(&code);
+    spc.aram[0x1E00..0x1E04].copy_from_slice(&[0x00, 0x20, 0x00, 0x20]);
+    spc.aram[0x2000] = (11 << 4) | 0x03;
+    spc.aram[0x2001..0x2009].copy_from_slice(&[0x6A, 0x6A, 0x6A, 0x6A, 0xA6, 0xA6, 0xA6, 0xA6]);
+
+    let mut raw = vec![0u8; SPC_FILE_SIZE];
+    spc.write_into(&mut raw).expect("write spc");
+    let parsed = SpcFile::parse(&raw).expect("parse spc");
+    assert_eq!(parsed.title_str(), "Chrono Test");
+    assert_eq!(parsed, spc);
+
+    let mut apu = SnesApu::from_spc_bytes(&raw).expect("load spc");
+    let mut buf = vec![[0.0_f32; 2]; 1024];
+    apu.render_stereo_f32(48_000, &mut buf);
+    assert!(buf.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
+}

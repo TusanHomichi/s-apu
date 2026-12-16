@@ -1,0 +1,27 @@
+[package]
+name = "snes-apu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/TusanHomichi/snes-apu"
+readme = "README.md"
+exclude = ["/.github/", "/.gitattributes", "/.gitignore"]
+description = "A clean-room, dependency-free, no_std Rust emulator of the SNES Sony S-SMP (SPC700) and S-DSP audio subsystem"
+keywords = ["snes", "spc700", "sdsp", "apu", "emulator"]
+categories = ["multimedia::audio", "emulators", "no-std"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
