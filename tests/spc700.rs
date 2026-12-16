@@ -175,6 +175,11 @@ fn spc_file_roundtrip_and_apu_playback() {
     spc.aram[0x2001..0x2009].copy_from_slice(&[0x6A, 0x6A, 0x6A, 0x6A, 0xA6, 0xA6, 0xA6, 0xA6]);
 
     let mut raw = vec![0u8; SPC_FILE_SIZE];
+    // Real-world .spc dumps commonly leave 0xFF open-bus fill at ARAM[$00F0];
+    // loading an .spc must initialize $F0 TEST to 0x0A so timers keep running.
+    spc.aram[0x00F0] = 0xFF;
+    spc.aram[0x00FA] = 2; // Timer 0 target = 2
+    spc.aram[0x00F1] = 0x01; // Timer 0 enabled
     spc.write_into(&mut raw).expect("write spc");
     let parsed = SpcFile::parse(&raw).expect("parse spc");
     assert_eq!(parsed.title_str(), "Chrono Test");
@@ -184,4 +189,8 @@ fn spc_file_roundtrip_and_apu_playback() {
     let mut buf = vec![[0.0_f32; 2]; 1024];
     apu.render_stereo_f32(48_000, &mut buf);
     assert!(buf.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
+    assert!(
+        apu.timer_state(0).output > 0,
+        "Timer 0 must tick even when ARAM[$00F0] == 0xFF in .spc snapshot"
+    );
 }

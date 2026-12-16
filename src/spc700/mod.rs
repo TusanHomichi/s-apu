@@ -209,11 +209,10 @@ impl Spc700 {
     }
 
     fn restore_io_from_aram(&mut self, dsp_regs: &[u8; 128]) {
-        self.test_reg = if self.aram[0x00F0] == 0 {
-            0x0A
-        } else {
-            self.aram[0x00F0]
-        };
+        // .spc v0.30 snapshots do not serialize the write-only $F0 TEST
+        // register (ARAM[$00F0] often holds 0xFF or 0x00 RAM fill), so always
+        // initialize $F0 to its hardware power-on value 0x0A.
+        self.test_reg = 0x0A;
         let ctrl = self.aram[0x00F1] & 0x87;
         self.control = ctrl;
         for (i, timer) in self.timers.iter_mut().enumerate() {
