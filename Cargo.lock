@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "snes-apu"
-version = "0.1.0"
+name = "s-apu"
+version = "0.2.0"

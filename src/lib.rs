@@ -6,7 +6,7 @@
 //! # Quick start
 //!
 //! ```
-//! use snes_apu::SnesApu;
+//! use s_apu::SnesApu;
 //!
 //! let mut apu = SnesApu::new();
 //! // Set up a 16-sample looping BRR block in ARAM and key on Voice 0:

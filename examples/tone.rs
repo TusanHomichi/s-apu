@@ -3,7 +3,7 @@
 //!
 //! Usage: `cargo run --release --example tone -- tone.wav`
 
-use snes_apu::{OutputFilter, SnesApu};
+use s_apu::{OutputFilter, SnesApu};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 

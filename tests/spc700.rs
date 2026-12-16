@@ -1,7 +1,7 @@
 //! SPC700 (S-SMP) CPU instruction, timer, `$F0` TEST register, and clean-room
 //! `$AA/$BB/$CC` IPL boot protocol tests.
 
-use snes_apu::{CLEAN_ROOM_IPL_ROM, FLAG_C, FLAG_V, SPC_FILE_SIZE, SnesApu, Spc700, SpcFile};
+use s_apu::{CLEAN_ROOM_IPL_ROM, FLAG_C, FLAG_V, SPC_FILE_SIZE, SnesApu, Spc700, SpcFile};
 
 fn run_program(program: &[u8]) -> Spc700 {
     let mut cpu = Spc700::new();

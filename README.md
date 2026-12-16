@@ -1,6 +1,8 @@
-# snes-apu
+# s-apu
 
 [![CI](https://github.com/TusanHomichi/snes-apu/actions/workflows/ci.yml/badge.svg)](https://github.com/TusanHomichi/snes-apu/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/s-apu.svg)](https://crates.io/crates/s-apu)
+[![docs.rs](https://docs.rs/s-apu/badge.svg)](https://docs.rs/s-apu)
 
 A clean-room, dependency-free, `#![no_std]` Rust emulator of the Super
 Nintendo (SNES / Super Famicom) audio subsystem: the Sony **S-SMP** (SPC700
@@ -38,11 +40,11 @@ existing one. `spc` also accepts `--band-limited` / `--linear`,
 ## Use it in a Rust project
 
 ```sh
-cargo add snes-apu --git https://github.com/TusanHomichi/snes-apu
+cargo add s-apu
 ```
 
 ```rust
-use snes_apu::SnesApu;
+use s_apu::SnesApu;
 
 let mut apu = SnesApu::new();
 // Program a looping 16-sample BRR wave in ARAM and key on Voice 0:

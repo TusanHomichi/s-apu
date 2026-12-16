@@ -3,7 +3,7 @@
 //! LFSR noise, PMON >> 5 + 14-bit clamp, per-voice clipping, FIR 16-bit wrap
 //! on taps 0..6 vs clamp on tap 7, and host voice muting.
 
-use snes_apu::{Dsp, EnvelopeMode, SnesApu, decode_brr_block, decode_brr_into};
+use s_apu::{Dsp, EnvelopeMode, SnesApu, decode_brr_block, decode_brr_into};
 
 #[test]
 fn brr_decoder_handles_all_four_filters_and_shift_above_12() {

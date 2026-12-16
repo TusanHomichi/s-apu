@@ -1,7 +1,7 @@
 //! Deterministic binary save-state snapshot round-trip, atomic validation,
 //! and corrupt-buffer fuzz tests.
 
-use snes_apu::{OutputFilter, ResampleMode, STATE_SIZE, SnesApu, StateError};
+use s_apu::{OutputFilter, ResampleMode, STATE_SIZE, SnesApu, StateError};
 
 fn active_apu(mode: ResampleMode, filter: OutputFilter) -> Box<SnesApu> {
     let mut apu = Box::new(

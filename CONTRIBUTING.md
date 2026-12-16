@@ -1,4 +1,4 @@
-# Contributing to snes-apu
+# Contributing to s-apu
 
 This crate is a clean-room, `#![no_std]`, zero-dependency, MIT-licensed Rust
 implementation of the SNES Sony S-SMP (SPC700) and S-DSP audio subsystem.

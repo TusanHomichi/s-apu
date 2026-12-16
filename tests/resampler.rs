@@ -1,6 +1,6 @@
 //! Resampling, additive mixing, analog filtering, and batch native API tests.
 
-use snes_apu::{OutputFilter, ResampleMode, SnesApu};
+use s_apu::{OutputFilter, ResampleMode, SnesApu};
 
 fn tone_apu(mode: ResampleMode, filter: OutputFilter) -> Box<SnesApu> {
     let mut apu = Box::new(

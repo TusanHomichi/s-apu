@@ -1,6 +1,6 @@
 //! Measure S-SMP + S-DSP native 32 kHz and 48 kHz resampled throughput.
 
-use snes_apu::{DSP_SAMPLE_RATE, OutputFilter, ResampleMode, STATE_SIZE, SnesApu};
+use s_apu::{DSP_SAMPLE_RATE, OutputFilter, ResampleMode, STATE_SIZE, SnesApu};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -124,11 +124,11 @@ fn main() {
 
     black_box((acc, f1 + f2 + f3));
     println!(
-        "snes-apu efficiency: size_of::<SnesApu>() = {} bytes, STATE_SIZE = {} bytes",
+        "s-apu efficiency: size_of::<SnesApu>() = {} bytes, STATE_SIZE = {} bytes",
         core::mem::size_of::<SnesApu>(),
         STATE_SIZE
     );
-    println!("snes-apu throughput ({seconds}s busy 8-voice + echo + SPC700 timer loop):");
+    println!("s-apu throughput ({seconds}s busy 8-voice + echo + SPC700 timer loop):");
     println!("  clock_native_samples (32 kHz):              {native_x:6.1}x realtime");
     println!("  render_stereo_f32 Linear 48k:               {lin_x:6.1}x realtime");
     println!("  render_stereo_f32 Sinc (32-tap) 48k:        {sinc_x:6.1}x realtime");

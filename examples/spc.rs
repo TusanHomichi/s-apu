@@ -7,7 +7,7 @@
 //!     [--rate 48000] [--duration 30] [--fade 3] [--mute <mask>]
 //! ```
 
-use snes_apu::{OutputFilter, ResampleMode, SnesApu};
+use s_apu::{OutputFilter, ResampleMode, SnesApu};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 
@@ -20,7 +20,7 @@ struct RenderOptions {
     mute_mask: u8,
 }
 
-fn render_spc(data: &[u8], opts: &RenderOptions) -> Result<Vec<[i16; 2]>, snes_apu::SpcError> {
+fn render_spc(data: &[u8], opts: &RenderOptions) -> Result<Vec<[i16; 2]>, s_apu::SpcError> {
     let mut apu = SnesApu::from_spc_bytes(data)?
         .with_resample_mode(opts.mode)
         .with_output_filter(opts.filter);
@@ -173,7 +173,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snes_apu::{SPC_FILE_SIZE, SpcFile};
+    use s_apu::{SPC_FILE_SIZE, SpcFile};
 
     #[test]
     fn renders_synthetic_spc_file() {
