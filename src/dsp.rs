@@ -274,7 +274,32 @@ pub fn decode_brr_into(brr_bytes: &[u8], out: &mut [i16]) -> usize {
 }
 
 /// Maximum number of 32 kHz S-DSP samples processed in a single voice-major batch.
-pub(crate) const DSP_BATCH_MAX: usize = 64;
+pub(crate) const DSP_BATCH_MAX: usize = 128;
+
+/// Returns `true` if `rate` can fire at any point during `n` consecutive
+/// decrements starting from `start_counter` (`c_0 = dec(start_counter)` .. `c_{n-1}`).
+#[inline(always)]
+fn rate_may_fire_in_batch(start_counter: u32, n: u32, rate: u8) -> bool {
+    let r = usize::from(rate & 0x1F);
+    let p = u32::from(COUNTER_RATE[r]);
+    if p == 0 {
+        return false;
+    }
+    if p <= n {
+        return true;
+    }
+    // Wrap-around inside the batch (1 <= start_counter < n): conservatively true.
+    if start_counter > 0 && start_counter < n {
+        return true;
+    }
+    let c0 = if start_counter == 0 {
+        COUNTER_MODULO - 1
+    } else {
+        start_counter - 1
+    };
+    let off = u32::from(COUNTER_OFFSET[r]);
+    ((c0 + off) % p) < n
+}
 
 /// Transient in-progress state for lazy 32-slot (`T0..T31`) S-DSP TDM
 /// catch-up when the S-SMP reads or writes `$00F3` mid-sample. Always idle
@@ -794,9 +819,26 @@ impl Dsp {
             let kof = self.regs[0x5C];
             let remaining = out.len() - offset;
 
-            // Fall back to scalar sample-by-sample when KON/KOF/PMON/soft-reset
-            // or tiny remainder is active.
-            if soft_reset || pmon != 0 || self.kon_pending != 0 || kof != 0 || remaining < 4 {
+            // Fall back to scalar sample-by-sample only when soft-reset, PMON,
+            // pending KON, an active voice not yet in Release targeted by KOF,
+            // or a tiny remainder is present.
+            let kof_pending = if kof != 0 {
+                let mut m = kof & self.active_mask;
+                let mut needs_release = false;
+                while m != 0 {
+                    let v = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if self.voices[v].env_mode != EnvelopeMode::Release {
+                        needs_release = true;
+                        break;
+                    }
+                }
+                needs_release
+            } else {
+                false
+            };
+
+            if soft_reset || pmon != 0 || self.kon_pending != 0 || kof_pending || remaining < 4 {
                 out[offset] = self.step_sample_inner::<false>(aram).1;
                 offset += 1;
                 continue;
@@ -808,31 +850,57 @@ impl Dsp {
         }
     }
 
+    /// Returns whether writing `val` to S-DSP register `addr` is a guaranteed
+    /// hardware no-op (leaves every observable S-DSP register, voice, echo, and
+    /// key-on state completely unchanged), allowing `Spc700` to skip flushing
+    /// deferred DSP batches and 32-slot TDM catch-up on redundant register
+    /// refreshes (common in N-SPC/AKAO bulk upload loops).
+    #[inline(always)]
+    pub(crate) fn is_noop_write(&self, addr: u8, val: u8) -> bool {
+        if addr >= 0x80 {
+            return true;
+        }
+        let idx = usize::from(addr);
+        if idx == 0x7C {
+            // Any write to ENDX clears all voice-end flags.
+            return false;
+        }
+        if idx == 0x4C {
+            // Writing 0 to KON when KON is already 0 triggers no key-ons.
+            return val == 0 && self.regs[0x4C] == 0;
+        }
+        // ENVX (x8) and OUTX (x9) are updated by the DSP during deferred samples.
+        if (idx & 0x0F) == 0x08 || (idx & 0x0F) == 0x09 {
+            return false;
+        }
+        self.regs[idx] == val
+    }
+
     /// Returns whether an S-SMP write to `addr` could be observed by the S-DSP
-    /// during deferred samples (overlaps active echo RAM, DIR table, or any
-    /// active voice's BRR data region).
+    /// during deferred samples (overlaps active echo RAM, any active voice's
+    /// DIR table entry, or any active voice's BRR data region).
     #[inline(always)]
     pub(crate) fn aram_write_conflicts(&self, addr: u16) -> bool {
         let flg = self.regs[0x6C];
-        if (flg & 0xA0) == 0 {
+        if (flg & 0x80) == 0 {
             let esa = u16::from(self.regs[0x6D]) << 8;
-            if addr.wrapping_sub(esa) < self.echo_len {
+            let edl_len = ((u16::from(self.regs[0x7D] & 0x0F)) << 11).max(4);
+            if addr.wrapping_sub(esa) < self.echo_len.max(edl_len) {
                 return true;
             }
         }
         let dir_page = u16::from(self.regs[0x5D]) << 8;
-        if addr.wrapping_sub(dir_page) < 0x0400 {
-            return true;
-        }
-        // Only flush for BRR data writes when addr is at or above the lowest
-        // active BRR/DIR address (safe conservative bound with zero false negatives).
-        let mut m = self.active_mask;
+        // Fast check: only inspect active voices' DIR entries and BRR ranges.
+        // Avoid wrapping DIR=$FF00+0x400 into zero-page ($0000..$02FF)!
+        let mut m = self.active_mask | self.kon_pending;
         while m != 0 {
             let v = m.trailing_zeros() as usize;
             m &= m - 1;
-            // A 64-sample batch at max pitch (0x3FFF, ~4 samples/tick) advances at
-            // most ~256 samples = 16 BRR blocks = 144 bytes (plus loop jumps).
-            // Conservatively flush if addr >= min_brr_region or within 1 KiB of brr_addr.
+            let srcn = u16::from(self.regs[v * 0x10 + 4]);
+            let entry = dir_page.wrapping_add(srcn * 4);
+            if addr.wrapping_sub(entry) < 4 {
+                return true;
+            }
             if addr.wrapping_sub(self.voices[v].brr_addr) < 0x0400 {
                 return true;
             }
@@ -840,10 +908,47 @@ impl Dsp {
         false
     }
 
+    /// Returns whether ANY address in `$0000..=$01FF` (direct page + hardware
+    /// stack) overlaps the S-DSP's active echo buffer, DIR entries, or BRR data.
+    /// Computed once per deferred CPU chunk so direct-page and stack writes
+    /// need only a single branch instead of scanning all active voices.
+    #[inline]
+    pub(crate) fn low_pages_conflict(&self) -> bool {
+        #[inline(always)]
+        fn range_hits_low(start: u16, len: u16) -> bool {
+            // Range [start, start + len) wraps mod 65536; it intersects
+            // [0x0000, 0x0200) iff start < 0x0200 or start + len wraps past 0xFFFF.
+            start < 0x0200 || u32::from(start) + u32::from(len) > 0x1_0000
+        }
+
+        let flg = self.regs[0x6C];
+        if (flg & 0x80) == 0 {
+            let esa = u16::from(self.regs[0x6D]) << 8;
+            let edl_len = ((u16::from(self.regs[0x7D] & 0x0F)) << 11).max(4);
+            if range_hits_low(esa, self.echo_len.max(edl_len)) {
+                return true;
+            }
+        }
+        let dir_page = u16::from(self.regs[0x5D]) << 8;
+        let mut m = self.active_mask | self.kon_pending;
+        while m != 0 {
+            let v = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let srcn = u16::from(self.regs[v * 0x10 + 4]);
+            let entry = dir_page.wrapping_add(srcn * 4);
+            if range_hits_low(entry, 4) || range_hits_low(self.voices[v].brr_addr, 0x0400) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Voice-major batch synthesizer for `n <= DSP_BATCH_MAX` samples where no
-    /// DSP registers change and `soft_reset == false && pmon == 0 && kon_pending == 0 && kof == 0`.
+    /// DSP registers change and `soft_reset == false && pmon == 0 && kon_pending == 0`
+    /// and no active voice needs a fresh `KOF` transition.
     fn step_samples_voice_major(&mut self, aram: &mut [u8; 65_536], out: &mut [[i16; 2]]) {
         let n = out.len();
+        let n_u32 = n as u32;
         debug_assert!(n <= DSP_BATCH_MAX);
 
         let flg = self.regs[0x6C];
@@ -851,33 +956,65 @@ impl Dsp {
         let echo_write_disabled = (flg & 0x20) != 0;
         let dir_page = u16::from(self.regs[0x5D]) << 8;
         let non = self.regs[0x3D];
-        let eon = self.regs[0x4D];
+        let eon = if echo_write_disabled {
+            0
+        } else {
+            self.regs[0x4D]
+        };
         let mute_mask = self.voice_mute_mask;
-
-        // Precompute rate-counter event masks (and LFSR noise sequence) for the chunk.
-        let mut events = [0u32; DSP_BATCH_MAX];
-        let mut events_or = 0u32;
-        let mut noise_seq = [0i16; DSP_BATCH_MAX];
-        let mut counter = self.counter;
-        let mut noise = self.noise;
+        let start_counter = self.counter;
         let noise_rate = flg & 0x1F;
-        for i in 0..n {
-            counter = if counter == 0 {
-                COUNTER_MODULO - 1
+
+        // Lazily compute per-sample `events[0..n]` ONLY if a voice actually
+        // needs per-sample envelope ticking or `noise_rate` fires in this batch.
+        let mut events = [0u32; DSP_BATCH_MAX];
+        let mut events_ready = false;
+        let mut noise_seq = [0i16; DSP_BATCH_MAX];
+
+        if non != 0 || rate_may_fire_in_batch(start_counter, n_u32, noise_rate) {
+            let mut counter = start_counter;
+            let mut noise = self.noise;
+            if non == 0 {
+                for slot in &mut events[..n] {
+                    counter = if counter == 0 {
+                        COUNTER_MODULO - 1
+                    } else {
+                        counter - 1
+                    };
+                    let ev = compute_counter_events(counter);
+                    *slot = ev;
+                    if Self::counter_poll_mask(ev, noise_rate) {
+                        let feedback = ((noise << 14) ^ (noise << 13)) & 0x4000;
+                        noise = feedback | (noise >> 1);
+                    }
+                }
             } else {
-                counter - 1
-            };
-            let ev = compute_counter_events(counter);
-            events[i] = ev;
-            events_or |= ev;
-            if Self::counter_poll_mask(ev, noise_rate) {
-                let feedback = ((noise << 14) ^ (noise << 13)) & 0x4000;
-                noise = feedback | (noise >> 1);
+                for i in 0..n {
+                    counter = if counter == 0 {
+                        COUNTER_MODULO - 1
+                    } else {
+                        counter - 1
+                    };
+                    let ev = compute_counter_events(counter);
+                    events[i] = ev;
+                    if Self::counter_poll_mask(ev, noise_rate) {
+                        let feedback = ((noise << 14) ^ (noise << 13)) & 0x4000;
+                        noise = feedback | (noise >> 1);
+                    }
+                    noise_seq[i] = (noise as i16) << 1;
+                }
             }
-            noise_seq[i] = (noise as i16) << 1;
+            self.counter = counter;
+            self.noise = noise;
+            events_ready = true;
+        } else {
+            // Fast O(1) counter advance with zero per-sample counter work.
+            self.counter = if start_counter >= n_u32 {
+                start_counter - n_u32
+            } else {
+                COUNTER_MODULO + start_counter - n_u32
+            };
         }
-        self.counter = counter;
-        self.noise = noise;
         if (n & 1) != 0 {
             self.every_other_sample = !self.every_other_sample;
         }
@@ -886,6 +1023,8 @@ impl Dsp {
         let mut main_r = [0i32; DSP_BATCH_MAX];
         let mut echo_in_l = [0i32; DSP_BATCH_MAX];
         let mut echo_in_r = [0i32; DSP_BATCH_MAX];
+        let mut has_main = false;
+        let mut has_echo = false;
 
         let mut active = self.active_mask;
         let mut m = active;
@@ -915,15 +1054,13 @@ impl Dsp {
             let mut last_outx = self.regs[base + 9];
 
             if voice.kon_delay == 0 && !use_noise && voice.active {
-                // Determine whether this voice's envelope is guaranteed constant
-                // across all `n` samples (Direct GAIN, SR=0, or zero counter
-                // ticks for this voice's active envelope rate).
+                // O(1) constant-envelope check using `rate_may_fire_in_batch`.
                 let const_env: Option<i32> = if voice.env_mode == EnvelopeMode::Release {
                     if voice.env == 0 { Some(0) } else { None }
                 } else if (adsr1 & 0x80) == 0 {
                     if (gain & 0x80) == 0 {
                         Some(i32::from(gain & 0x7F) << 4)
-                    } else if !Self::counter_poll_mask(events_or, gain & 0x1F) {
+                    } else if !rate_may_fire_in_batch(start_counter, n_u32, gain & 0x1F) {
                         Some(voice.env)
                     } else {
                         None
@@ -932,7 +1069,7 @@ impl Dsp {
                     match voice.env_mode {
                         EnvelopeMode::Attack => {
                             let rate = (adsr1 & 0x0F) * 2 + 1;
-                            if !Self::counter_poll_mask(events_or, rate) {
+                            if !rate_may_fire_in_batch(start_counter, n_u32, rate) {
                                 Some(voice.env)
                             } else {
                                 None
@@ -941,7 +1078,9 @@ impl Dsp {
                         EnvelopeMode::Decay => {
                             let sl = i32::from((adsr2 >> 5) & 0x07);
                             let rate = ((adsr1 >> 4) & 0x07) * 2 + 16;
-                            if (voice.env >> 8) > sl && !Self::counter_poll_mask(events_or, rate) {
+                            if (voice.env >> 8) > sl
+                                && !rate_may_fire_in_batch(start_counter, n_u32, rate)
+                            {
                                 Some(voice.env)
                             } else {
                                 None
@@ -949,7 +1088,7 @@ impl Dsp {
                         }
                         EnvelopeMode::Sustain => {
                             let sr = adsr2 & 0x1F;
-                            if !Self::counter_poll_mask(events_or, sr) {
+                            if !rate_may_fire_in_batch(start_counter, n_u32, sr) {
                                 Some(voice.env)
                             } else {
                                 None
@@ -963,11 +1102,12 @@ impl Dsp {
                     voice.env = env;
                     if env == 0 {
                         // Silent constant-envelope voice: advance pitch/BRR only for ENDX.
+                        let mut interp_pos = u32::from(voice.interp_pos);
                         for _ in 0..n {
-                            let next_pos = u32::from(voice.interp_pos) + pitch;
-                            voice.interp_pos = (next_pos & 0x3FFF) as u16;
-                            if next_pos >= 0x4000 {
-                                let mut groups = next_pos >> 14;
+                            interp_pos += pitch;
+                            if interp_pos >= 0x4000 {
+                                let mut groups = interp_pos >> 14;
+                                interp_pos &= 0x3FFF;
                                 while groups > 0 && voice.active {
                                     Self::decode_brr_group(
                                         &mut voice,
@@ -984,24 +1124,26 @@ impl Dsp {
                                 }
                             }
                         }
+                        voice.interp_pos = interp_pos as u16;
                         last_envx = 0;
                         last_outx = 0;
                     } else if !unmuted {
                         // Host-muted constant-envelope voice: advance BRR and compute final OUTX.
                         let mut final_out = 0i32;
+                        let mut interp_pos = u32::from(voice.interp_pos);
                         for i in 0..n {
                             if i + 1 == n {
                                 let sample_val = gaussian_interpolate(
                                     &voice.brr_buf,
                                     usize::from(voice.brr_pos),
-                                    voice.interp_pos,
+                                    interp_pos as u16,
                                 );
                                 final_out = ((sample_val * env) >> 11) & !1;
                             }
-                            let next_pos = u32::from(voice.interp_pos) + pitch;
-                            voice.interp_pos = (next_pos & 0x3FFF) as u16;
-                            if next_pos >= 0x4000 {
-                                let mut groups = next_pos >> 14;
+                            interp_pos += pitch;
+                            if interp_pos >= 0x4000 {
+                                let mut groups = interp_pos >> 14;
+                                interp_pos &= 0x3FFF;
                                 while groups > 0 && voice.active {
                                     Self::decode_brr_group(
                                         &mut voice,
@@ -1020,6 +1162,7 @@ impl Dsp {
                                 }
                             }
                         }
+                        voice.interp_pos = interp_pos as u16;
                         if voice.active {
                             last_envx = (env >> 4) as u8;
                             last_outx = (final_out >> 8) as u8;
@@ -1027,41 +1170,83 @@ impl Dsp {
                     } else if !use_echo {
                         // Branch-free constant-envelope dry voice loop.
                         let mut final_out = 0i32;
-                        for i in 0..n {
-                            let sample_val = gaussian_interpolate(
-                                &voice.brr_buf,
-                                usize::from(voice.brr_pos),
-                                voice.interp_pos,
-                            );
-                            let voice_out = ((sample_val * env) >> 11) & !1;
-                            final_out = voice_out;
-                            let ch_l = (voice_out * vol_l) >> 7;
-                            let ch_r = (voice_out * vol_r) >> 7;
-                            main_l[i] = (main_l[i] + ch_l).clamp(-32_768, 32_767);
-                            main_r[i] = (main_r[i] + ch_r).clamp(-32_768, 32_767);
+                        let mut interp_pos = u32::from(voice.interp_pos);
+                        let mut brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                        if !has_main {
+                            for i in 0..n {
+                                let sample_val = gaussian_interpolate(
+                                    &voice.brr_buf,
+                                    brr_pos,
+                                    interp_pos as u16,
+                                );
+                                let voice_out = ((sample_val * env) >> 11) & !1;
+                                final_out = voice_out;
+                                main_l[i] = (voice_out * vol_l) >> 7;
+                                main_r[i] = (voice_out * vol_r) >> 7;
 
-                            let next_pos = u32::from(voice.interp_pos) + pitch;
-                            voice.interp_pos = (next_pos & 0x3FFF) as u16;
-                            if next_pos >= 0x4000 {
-                                let mut groups = next_pos >> 14;
-                                while groups > 0 && voice.active {
-                                    Self::decode_brr_group(
-                                        &mut voice,
-                                        aram,
-                                        dir_page,
-                                        srcn,
-                                        &mut endx_reg,
-                                        mask,
-                                    );
-                                    groups -= 1;
+                                interp_pos += pitch;
+                                if interp_pos >= 0x4000 {
+                                    let mut groups = interp_pos >> 14;
+                                    interp_pos &= 0x3FFF;
+                                    while groups > 0 && voice.active {
+                                        Self::decode_brr_group(
+                                            &mut voice,
+                                            aram,
+                                            dir_page,
+                                            srcn,
+                                            &mut endx_reg,
+                                            mask,
+                                        );
+                                        groups -= 1;
+                                    }
+                                    brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                                    if !voice.active {
+                                        last_envx = 0;
+                                        last_outx = 0;
+                                        break;
+                                    }
                                 }
-                                if !voice.active {
-                                    last_envx = 0;
-                                    last_outx = 0;
-                                    break;
+                            }
+                            has_main = true;
+                        } else {
+                            for i in 0..n {
+                                let sample_val = gaussian_interpolate(
+                                    &voice.brr_buf,
+                                    brr_pos,
+                                    interp_pos as u16,
+                                );
+                                let voice_out = ((sample_val * env) >> 11) & !1;
+                                final_out = voice_out;
+                                let ch_l = (voice_out * vol_l) >> 7;
+                                let ch_r = (voice_out * vol_r) >> 7;
+                                main_l[i] = (main_l[i] + ch_l).clamp(-32_768, 32_767);
+                                main_r[i] = (main_r[i] + ch_r).clamp(-32_768, 32_767);
+
+                                interp_pos += pitch;
+                                if interp_pos >= 0x4000 {
+                                    let mut groups = interp_pos >> 14;
+                                    interp_pos &= 0x3FFF;
+                                    while groups > 0 && voice.active {
+                                        Self::decode_brr_group(
+                                            &mut voice,
+                                            aram,
+                                            dir_page,
+                                            srcn,
+                                            &mut endx_reg,
+                                            mask,
+                                        );
+                                        groups -= 1;
+                                    }
+                                    brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                                    if !voice.active {
+                                        last_envx = 0;
+                                        last_outx = 0;
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        voice.interp_pos = interp_pos as u16;
                         if voice.active {
                             last_envx = (env >> 4) as u8;
                             last_outx = (final_out >> 8) as u8;
@@ -1069,49 +1254,110 @@ impl Dsp {
                     } else {
                         // Branch-free constant-envelope dry + echo voice loop.
                         let mut final_out = 0i32;
-                        for i in 0..n {
-                            let sample_val = gaussian_interpolate(
-                                &voice.brr_buf,
-                                usize::from(voice.brr_pos),
-                                voice.interp_pos,
-                            );
-                            let voice_out = ((sample_val * env) >> 11) & !1;
-                            final_out = voice_out;
-                            let ch_l = (voice_out * vol_l) >> 7;
-                            let ch_r = (voice_out * vol_r) >> 7;
-                            main_l[i] = (main_l[i] + ch_l).clamp(-32_768, 32_767);
-                            main_r[i] = (main_r[i] + ch_r).clamp(-32_768, 32_767);
-                            echo_in_l[i] = (echo_in_l[i] + ch_l).clamp(-32_768, 32_767);
-                            echo_in_r[i] = (echo_in_r[i] + ch_r).clamp(-32_768, 32_767);
+                        let mut interp_pos = u32::from(voice.interp_pos);
+                        let mut brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                        if !has_main && !has_echo {
+                            for i in 0..n {
+                                let sample_val = gaussian_interpolate(
+                                    &voice.brr_buf,
+                                    brr_pos,
+                                    interp_pos as u16,
+                                );
+                                let voice_out = ((sample_val * env) >> 11) & !1;
+                                final_out = voice_out;
+                                let ch_l = (voice_out * vol_l) >> 7;
+                                let ch_r = (voice_out * vol_r) >> 7;
+                                main_l[i] = ch_l;
+                                main_r[i] = ch_r;
+                                echo_in_l[i] = ch_l;
+                                echo_in_r[i] = ch_r;
 
-                            let next_pos = u32::from(voice.interp_pos) + pitch;
-                            voice.interp_pos = (next_pos & 0x3FFF) as u16;
-                            if next_pos >= 0x4000 {
-                                let mut groups = next_pos >> 14;
-                                while groups > 0 && voice.active {
-                                    Self::decode_brr_group(
-                                        &mut voice,
-                                        aram,
-                                        dir_page,
-                                        srcn,
-                                        &mut endx_reg,
-                                        mask,
-                                    );
-                                    groups -= 1;
-                                }
-                                if !voice.active {
-                                    last_envx = 0;
-                                    last_outx = 0;
-                                    break;
+                                interp_pos += pitch;
+                                if interp_pos >= 0x4000 {
+                                    let mut groups = interp_pos >> 14;
+                                    interp_pos &= 0x3FFF;
+                                    while groups > 0 && voice.active {
+                                        Self::decode_brr_group(
+                                            &mut voice,
+                                            aram,
+                                            dir_page,
+                                            srcn,
+                                            &mut endx_reg,
+                                            mask,
+                                        );
+                                        groups -= 1;
+                                    }
+                                    brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                                    if !voice.active {
+                                        last_envx = 0;
+                                        last_outx = 0;
+                                        break;
+                                    }
                                 }
                             }
+                            has_main = true;
+                            has_echo = true;
+                        } else {
+                            for i in 0..n {
+                                let sample_val = gaussian_interpolate(
+                                    &voice.brr_buf,
+                                    brr_pos,
+                                    interp_pos as u16,
+                                );
+                                let voice_out = ((sample_val * env) >> 11) & !1;
+                                final_out = voice_out;
+                                let ch_l = (voice_out * vol_l) >> 7;
+                                let ch_r = (voice_out * vol_r) >> 7;
+                                main_l[i] = (main_l[i] + ch_l).clamp(-32_768, 32_767);
+                                main_r[i] = (main_r[i] + ch_r).clamp(-32_768, 32_767);
+                                echo_in_l[i] = (echo_in_l[i] + ch_l).clamp(-32_768, 32_767);
+                                echo_in_r[i] = (echo_in_r[i] + ch_r).clamp(-32_768, 32_767);
+
+                                interp_pos += pitch;
+                                if interp_pos >= 0x4000 {
+                                    let mut groups = interp_pos >> 14;
+                                    interp_pos &= 0x3FFF;
+                                    while groups > 0 && voice.active {
+                                        Self::decode_brr_group(
+                                            &mut voice,
+                                            aram,
+                                            dir_page,
+                                            srcn,
+                                            &mut endx_reg,
+                                            mask,
+                                        );
+                                        groups -= 1;
+                                    }
+                                    brr_pos = usize::from(voice.brr_pos) & 0x0F;
+                                    if !voice.active {
+                                        last_envx = 0;
+                                        last_outx = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            has_main = true;
+                            has_echo = true;
                         }
+                        voice.interp_pos = interp_pos as u16;
                         if voice.active {
                             last_envx = (env >> 4) as u8;
                             last_outx = (final_out >> 8) as u8;
                         }
                     }
                 } else {
+                    if !events_ready {
+                        let mut c = start_counter;
+                        for slot in &mut events[..n] {
+                            c = if c == 0 { COUNTER_MODULO - 1 } else { c - 1 };
+                            *slot = compute_counter_events(c);
+                        }
+                        events_ready = true;
+                    }
+                    has_main = true;
+                    if use_echo {
+                        has_echo = true;
+                    }
                     for i in 0..n {
                         Self::advance_voice_envelope(&mut voice, adsr1, adsr2, gain, events[i]);
                         let env = voice.env;
@@ -1173,6 +1419,18 @@ impl Dsp {
                     }
                 }
             } else {
+                if !events_ready {
+                    let mut c = start_counter;
+                    for slot in &mut events[..n] {
+                        c = if c == 0 { COUNTER_MODULO - 1 } else { c - 1 };
+                        *slot = compute_counter_events(c);
+                    }
+                    events_ready = true;
+                }
+                has_main = true;
+                if use_echo {
+                    has_echo = true;
+                }
                 for i in 0..n {
                     if !voice.active {
                         last_envx = 0;
@@ -1267,8 +1525,9 @@ impl Dsp {
             }
         }
         self.active_mask = active;
+        let _ = (has_main, has_echo);
 
-        // Echo FIR + ARAM ring + master output mix across the chunk.
+        // Echo FIR + ARAM ring + master output mix across the chunk (hoisted fast paths).
         let esa = u16::from(self.regs[0x6D]) << 8;
         let mvol_l = i32::from(self.regs[0x0C] as i8);
         let mvol_r = i32::from(self.regs[0x1C] as i8);
@@ -1276,9 +1535,8 @@ impl Dsp {
         let evol_r = i32::from(self.regs[0x3C] as i8);
         let efb = i32::from(self.regs[0x0D] as i8);
         let edl_len = ((u16::from(self.regs[0x7D] & 0x0F)) << 11).max(4);
-        let skip_fir =
-            self.fir_nonzero_mask == 0 || (echo_write_disabled && evol_l == 0 && evol_r == 0);
         let fir_mask = self.fir_nonzero_mask;
+        let skip_fir = fir_mask == 0 || (echo_write_disabled && evol_l == 0 && evol_r == 0);
         let c = self.fir_coeff;
         let mut fir_l = self.fir_l;
         let mut fir_r = self.fir_r;
@@ -1286,51 +1544,23 @@ impl Dsp {
         let mut echo_pos = self.echo_pos;
         let mut echo_len = self.echo_len;
 
-        for i in 0..n {
-            let ea = usize::from(esa.wrapping_add(echo_pos) & !3);
-            let eb = &aram[ea..ea + 4];
-            let ram_l = i32::from(i16::from_le_bytes([eb[0], eb[1]])) >> 1;
-            let ram_r = i32::from(i16::from_le_bytes([eb[2], eb[3]])) >> 1;
-            fir_l[fir_pos] = ram_l;
-            fir_l[fir_pos + 8] = ram_l;
-            fir_r[fir_pos] = ram_r;
-            fir_r[fir_pos + 8] = ram_r;
+        if !muted && !echo_write_disabled && fir_mask == 0x01 {
+            // Specialized branch-free single-tap C0 echo path (used by SM, CT Frog, SO, etc.).
+            let c0 = c[0];
+            for i in 0..n {
+                let ea = usize::from(esa.wrapping_add(echo_pos) & !3);
+                let eb = &aram[ea..ea + 4];
+                let ram_l = i32::from(i16::from_le_bytes([eb[0], eb[1]])) >> 1;
+                let ram_r = i32::from(i16::from_le_bytes([eb[2], eb[3]])) >> 1;
+                fir_l[fir_pos] = ram_l;
+                fir_l[fir_pos + 8] = ram_l;
+                fir_r[fir_pos] = ram_r;
+                fir_r[fir_pos + 8] = ram_r;
 
-            let (fir_out_l, fir_out_r) = if skip_fir {
-                (0, 0)
-            } else if fir_mask == 0x01 {
-                let out_l = (((fir_l[fir_pos + 1] * c[0]) >> 6) as i16 as i32) & !1;
-                let out_r = (((fir_r[fir_pos + 1] * c[0]) >> 6) as i16 as i32) & !1;
-                (out_l, out_r)
-            } else if fir_mask == 0x80 {
-                let out_l = ((fir_l[fir_pos + 8] * c[7]) >> 6).clamp(-32_768, 32_767) & !1;
-                let out_r = ((fir_r[fir_pos + 8] * c[7]) >> 6).clamp(-32_768, 32_767) & !1;
-                (out_l, out_r)
-            } else {
-                let fl = &fir_l[fir_pos + 1..fir_pos + 9];
-                let fr = &fir_r[fir_pos + 1..fir_pos + 9];
-                let mut sum_l = ((fl[0] * c[0]) >> 6) as i16 as i32;
-                sum_l = (sum_l + ((fl[1] * c[1]) >> 6)) as i16 as i32;
-                sum_l = (sum_l + ((fl[2] * c[2]) >> 6)) as i16 as i32;
-                sum_l = (sum_l + ((fl[3] * c[3]) >> 6)) as i16 as i32;
-                sum_l = (sum_l + ((fl[4] * c[4]) >> 6)) as i16 as i32;
-                sum_l = (sum_l + ((fl[5] * c[5]) >> 6)) as i16 as i32;
-                sum_l = (sum_l + ((fl[6] * c[6]) >> 6)) as i16 as i32;
-                let out_l = (sum_l + ((fl[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
+                let fir_out_l = (((fir_l[fir_pos + 1] * c0) >> 6) as i16 as i32) & !1;
+                let fir_out_r = (((fir_r[fir_pos + 1] * c0) >> 6) as i16 as i32) & !1;
+                fir_pos = (fir_pos + 1) & 7;
 
-                let mut sum_r = ((fr[0] * c[0]) >> 6) as i16 as i32;
-                sum_r = (sum_r + ((fr[1] * c[1]) >> 6)) as i16 as i32;
-                sum_r = (sum_r + ((fr[2] * c[2]) >> 6)) as i16 as i32;
-                sum_r = (sum_r + ((fr[3] * c[3]) >> 6)) as i16 as i32;
-                sum_r = (sum_r + ((fr[4] * c[4]) >> 6)) as i16 as i32;
-                sum_r = (sum_r + ((fr[5] * c[5]) >> 6)) as i16 as i32;
-                sum_r = (sum_r + ((fr[6] * c[6]) >> 6)) as i16 as i32;
-                let out_r = (sum_r + ((fr[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
-                (out_l, out_r)
-            };
-            fir_pos = (fir_pos + 1) & 7;
-
-            if !echo_write_disabled {
                 let write_l = ((echo_in_l[i] + ((fir_out_l * efb) >> 7)).clamp(-32_768, 32_767)
                     as i16)
                     & !1i16;
@@ -1344,23 +1574,155 @@ impl Dsp {
                 dst[1] = l1;
                 dst[2] = r0;
                 dst[3] = r1;
-            }
 
-            echo_pos = echo_pos.wrapping_add(4);
-            if echo_pos >= echo_len {
-                echo_pos = 0;
-                echo_len = edl_len;
-            }
+                echo_pos = echo_pos.wrapping_add(4);
+                if echo_pos >= echo_len {
+                    echo_pos = 0;
+                    echo_len = edl_len;
+                }
 
-            out[i] = if muted {
-                [0, 0]
-            } else {
                 let ml = (((main_l[i] * mvol_l) >> 7) + ((fir_out_l * evol_l) >> 7))
                     .clamp(-32_768, 32_767) as i16;
                 let mr = (((main_r[i] * mvol_r) >> 7) + ((fir_out_r * evol_r) >> 7))
                     .clamp(-32_768, 32_767) as i16;
-                [ml, mr]
-            };
+                out[i] = [ml, mr];
+            }
+        } else if !muted && !echo_write_disabled && !skip_fir {
+            // Specialized branch-free full 8-tap FIR echo path.
+            for i in 0..n {
+                let ea = usize::from(esa.wrapping_add(echo_pos) & !3);
+                let eb = &aram[ea..ea + 4];
+                let ram_l = i32::from(i16::from_le_bytes([eb[0], eb[1]])) >> 1;
+                let ram_r = i32::from(i16::from_le_bytes([eb[2], eb[3]])) >> 1;
+                fir_l[fir_pos] = ram_l;
+                fir_l[fir_pos + 8] = ram_l;
+                fir_r[fir_pos] = ram_r;
+                fir_r[fir_pos + 8] = ram_r;
+
+                let fl = &fir_l[fir_pos + 1..fir_pos + 9];
+                let fr = &fir_r[fir_pos + 1..fir_pos + 9];
+                let mut sum_l = ((fl[0] * c[0]) >> 6) as i16 as i32;
+                sum_l = (sum_l + ((fl[1] * c[1]) >> 6)) as i16 as i32;
+                sum_l = (sum_l + ((fl[2] * c[2]) >> 6)) as i16 as i32;
+                sum_l = (sum_l + ((fl[3] * c[3]) >> 6)) as i16 as i32;
+                sum_l = (sum_l + ((fl[4] * c[4]) >> 6)) as i16 as i32;
+                sum_l = (sum_l + ((fl[5] * c[5]) >> 6)) as i16 as i32;
+                sum_l = (sum_l + ((fl[6] * c[6]) >> 6)) as i16 as i32;
+                let fir_out_l = (sum_l + ((fl[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
+
+                let mut sum_r = ((fr[0] * c[0]) >> 6) as i16 as i32;
+                sum_r = (sum_r + ((fr[1] * c[1]) >> 6)) as i16 as i32;
+                sum_r = (sum_r + ((fr[2] * c[2]) >> 6)) as i16 as i32;
+                sum_r = (sum_r + ((fr[3] * c[3]) >> 6)) as i16 as i32;
+                sum_r = (sum_r + ((fr[4] * c[4]) >> 6)) as i16 as i32;
+                sum_r = (sum_r + ((fr[5] * c[5]) >> 6)) as i16 as i32;
+                sum_r = (sum_r + ((fr[6] * c[6]) >> 6)) as i16 as i32;
+                let fir_out_r = (sum_r + ((fr[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
+                fir_pos = (fir_pos + 1) & 7;
+
+                let write_l = ((echo_in_l[i] + ((fir_out_l * efb) >> 7)).clamp(-32_768, 32_767)
+                    as i16)
+                    & !1i16;
+                let write_r = ((echo_in_r[i] + ((fir_out_r * efb) >> 7)).clamp(-32_768, 32_767)
+                    as i16)
+                    & !1i16;
+                let [l0, l1] = write_l.to_le_bytes();
+                let [r0, r1] = write_r.to_le_bytes();
+                let dst = &mut aram[ea..ea + 4];
+                dst[0] = l0;
+                dst[1] = l1;
+                dst[2] = r0;
+                dst[3] = r1;
+
+                echo_pos = echo_pos.wrapping_add(4);
+                if echo_pos >= echo_len {
+                    echo_pos = 0;
+                    echo_len = edl_len;
+                }
+
+                let ml = (((main_l[i] * mvol_l) >> 7) + ((fir_out_l * evol_l) >> 7))
+                    .clamp(-32_768, 32_767) as i16;
+                let mr = (((main_r[i] * mvol_r) >> 7) + ((fir_out_r * evol_r) >> 7))
+                    .clamp(-32_768, 32_767) as i16;
+                out[i] = [ml, mr];
+            }
+        } else {
+            for i in 0..n {
+                let ea = usize::from(esa.wrapping_add(echo_pos) & !3);
+                let eb = &aram[ea..ea + 4];
+                let ram_l = i32::from(i16::from_le_bytes([eb[0], eb[1]])) >> 1;
+                let ram_r = i32::from(i16::from_le_bytes([eb[2], eb[3]])) >> 1;
+                fir_l[fir_pos] = ram_l;
+                fir_l[fir_pos + 8] = ram_l;
+                fir_r[fir_pos] = ram_r;
+                fir_r[fir_pos + 8] = ram_r;
+
+                let (fir_out_l, fir_out_r) = if skip_fir {
+                    (0, 0)
+                } else if fir_mask == 0x01 {
+                    let out_l = (((fir_l[fir_pos + 1] * c[0]) >> 6) as i16 as i32) & !1;
+                    let out_r = (((fir_r[fir_pos + 1] * c[0]) >> 6) as i16 as i32) & !1;
+                    (out_l, out_r)
+                } else if fir_mask == 0x80 {
+                    let out_l = ((fir_l[fir_pos + 8] * c[7]) >> 6).clamp(-32_768, 32_767) & !1;
+                    let out_r = ((fir_r[fir_pos + 8] * c[7]) >> 6).clamp(-32_768, 32_767) & !1;
+                    (out_l, out_r)
+                } else {
+                    let fl = &fir_l[fir_pos + 1..fir_pos + 9];
+                    let fr = &fir_r[fir_pos + 1..fir_pos + 9];
+                    let mut sum_l = ((fl[0] * c[0]) >> 6) as i16 as i32;
+                    sum_l = (sum_l + ((fl[1] * c[1]) >> 6)) as i16 as i32;
+                    sum_l = (sum_l + ((fl[2] * c[2]) >> 6)) as i16 as i32;
+                    sum_l = (sum_l + ((fl[3] * c[3]) >> 6)) as i16 as i32;
+                    sum_l = (sum_l + ((fl[4] * c[4]) >> 6)) as i16 as i32;
+                    sum_l = (sum_l + ((fl[5] * c[5]) >> 6)) as i16 as i32;
+                    sum_l = (sum_l + ((fl[6] * c[6]) >> 6)) as i16 as i32;
+                    let out_l = (sum_l + ((fl[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
+
+                    let mut sum_r = ((fr[0] * c[0]) >> 6) as i16 as i32;
+                    sum_r = (sum_r + ((fr[1] * c[1]) >> 6)) as i16 as i32;
+                    sum_r = (sum_r + ((fr[2] * c[2]) >> 6)) as i16 as i32;
+                    sum_r = (sum_r + ((fr[3] * c[3]) >> 6)) as i16 as i32;
+                    sum_r = (sum_r + ((fr[4] * c[4]) >> 6)) as i16 as i32;
+                    sum_r = (sum_r + ((fr[5] * c[5]) >> 6)) as i16 as i32;
+                    sum_r = (sum_r + ((fr[6] * c[6]) >> 6)) as i16 as i32;
+                    let out_r = (sum_r + ((fr[7] * c[7]) >> 6)).clamp(-32_768, 32_767) & !1;
+                    (out_l, out_r)
+                };
+                fir_pos = (fir_pos + 1) & 7;
+
+                if !echo_write_disabled {
+                    let write_l = ((echo_in_l[i] + ((fir_out_l * efb) >> 7)).clamp(-32_768, 32_767)
+                        as i16)
+                        & !1i16;
+                    let write_r = ((echo_in_r[i] + ((fir_out_r * efb) >> 7)).clamp(-32_768, 32_767)
+                        as i16)
+                        & !1i16;
+                    let [l0, l1] = write_l.to_le_bytes();
+                    let [r0, r1] = write_r.to_le_bytes();
+                    let dst = &mut aram[ea..ea + 4];
+                    dst[0] = l0;
+                    dst[1] = l1;
+                    dst[2] = r0;
+                    dst[3] = r1;
+                }
+
+                echo_pos = echo_pos.wrapping_add(4);
+                if echo_pos >= echo_len {
+                    echo_pos = 0;
+                    echo_len = edl_len;
+                }
+
+                out[i] = if muted {
+                    [0, 0]
+                } else {
+                    let ml = (((main_l[i] * mvol_l) >> 7) + ((fir_out_l * evol_l) >> 7))
+                        .clamp(-32_768, 32_767) as i16;
+                    let mr = (((main_r[i] * mvol_r) >> 7) + ((fir_out_r * evol_r) >> 7))
+                        .clamp(-32_768, 32_767) as i16;
+                    [ml, mr]
+                };
+            }
         }
 
         self.fir_l = fir_l;
@@ -1923,6 +2285,34 @@ mod tests {
                     expected,
                     "mismatch at counter={c} rate={rate}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rate_may_fire_in_batch_matches_exact_events_across_counter_space() {
+        for &n in &[1u32, 4, 32, 64, 128] {
+            for start in (0..COUNTER_MODULO).step_by(7) {
+                let mut fired_mask = 0u32;
+                let mut c = start;
+                for _ in 0..n {
+                    c = if c == 0 { COUNTER_MODULO - 1 } else { c - 1 };
+                    fired_mask |= compute_counter_events(c);
+                }
+                for rate in 0..32u8 {
+                    let actual = ((fired_mask >> rate) & 1) != 0;
+                    let predicted = rate_may_fire_in_batch(start, n, rate);
+                    assert!(
+                        predicted || !actual,
+                        "false negative at start={start} n={n} rate={rate}"
+                    );
+                    if start == 0 || start >= n {
+                        assert_eq!(
+                            predicted, actual,
+                            "non-wrap mismatch at start={start} n={n} rate={rate}"
+                        );
+                    }
+                }
             }
         }
     }

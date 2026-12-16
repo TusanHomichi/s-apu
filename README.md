@@ -102,12 +102,15 @@ assert!(frames.iter().any(|[l, r]| l.abs() > 0.05 && l == r));
   on voice 0), per-voice accumulator clipping, optional `clear_echo_buffer()`,
   and the 8-tap FIR echo filter with hardware 16-bit wrapping on taps 0–6 and
   clamping on tap 7.
-- **Performance & efficiency:** Register-cached SPC700 execution loop, lazy
-  S-DSP catch-up with branch-free constant-envelope 64-sample voice-major
-  batching (`Dsp::step_samples`), exact cycle-safe timer-poll idle
-  fast-forward, lazy power-of-two timer syncing, unrolled 3:2 48 kHz
-  polyphase sinc kernels with 4-lane SIMD-friendly accumulation, 1:1 native
-  32 kHz pass-through, and compact `66,321`-byte atomic save states.
+- **Performance & efficiency:** Single-counter register-cached SPC700 fast
+  loop with inline `$00F2` / no-op `$00F3` elision and O(1) low-page ARAM
+  conflict checks, lazy S-DSP catch-up with 128-sample voice-major batching
+  (`Dsp::step_samples`), O(1) lazy rate-counter event skipping and hoisted
+  FIR echo loops, universal zero-mutation fixed-point idle-loop acceleration
+  (covering multi-timer and `CALL`/`RET`/`JMP` wait loops), lazy power-of-two
+  timer syncing, unrolled 3:2 48 kHz polyphase sinc kernels with 4-lane
+  SIMD-friendly accumulation, 1:1 native 32 kHz pass-through, and compact
+  `66,321`-byte atomic save states.
 
 ## Contribute
 

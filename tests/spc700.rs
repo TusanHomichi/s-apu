@@ -370,3 +370,108 @@ fn f0_test_register_ram_write_disable_dividers_and_store_dummy_read() {
     dcpu.step_instruction(); // MOV $FD, A (0xC4)
     assert_eq!(dcpu.read(0x00FD), 0, "0xC4 must dummy-read and clear $FD");
 }
+
+#[test]
+fn universal_idle_loop_accelerator_matches_single_instruction_stepping_on_tri_ace_pattern() {
+    // Reproduces the 3-CALL + 2-timer (T0 + T1) + JMP-back wait loop style used
+    // by tri-Ace drivers (Tales of Phantasia / Star Ocean):
+    //   $085C: CALL $0900 ; CALL $0920 ; CALL $0940 ; JMP $085C
+    //   $0900: MOV A, $F4 ; CMP A, $F4 ; BNE $0900 ; EOR A, $83 ; BMI +1 ; RET ; NOP ; RET
+    //   $0920: MOV A, $FE ; BEQ +2 ; INC $11 ; RET
+    //   $0940: MOV A, $FD ; BEQ +2 ; INC $10 ; RET
+    for &(t0_target, t1_target) in &[(7u8, 19u8), (13, 13), (3, 41), (0, 29)] {
+        let mut batch_apu = SnesApu::new();
+        let mut step_apu = SnesApu::new();
+
+        for apu in [&mut batch_apu, &mut step_apu] {
+            let cpu = apu.cpu_mut();
+            cpu.write(0x00F1, 0x00); // disable IPL overlay & timers first
+            cpu.aram[0x0083] = 0x00;
+            cpu.aram[0x0010] = 0x00;
+            cpu.aram[0x0011] = 0x00;
+
+            // $085C main loop
+            cpu.aram[0x085C..0x0868].copy_from_slice(&[
+                0x3F, 0x00, 0x09, // CALL $0900
+                0x3F, 0x20, 0x09, // CALL $0920
+                0x3F, 0x40, 0x09, // CALL $0940
+                0x5F, 0x5C, 0x08, // JMP  $085C
+            ]);
+            // $0900 host-port check
+            cpu.aram[0x0900..0x090C].copy_from_slice(&[
+                0xE4, 0xF4, // MOV A, $F4
+                0x64, 0xF4, // CMP A, $F4
+                0xD0, 0xFA, // BNE $0900
+                0x44, 0x83, // EOR A, $83
+                0x30, 0x01, // BMI +1
+                0x6F, // RET
+                0x6F, // RET
+            ]);
+            // $0920 Timer 1 poll
+            cpu.aram[0x0920..0x0927].copy_from_slice(&[
+                0xE4, 0xFE, // MOV A, $FE
+                0xF0, 0x02, // BEQ +2 (to RET)
+                0xAB, 0x11, // INC $11
+                0x6F, // RET
+            ]);
+            // $0940 Timer 0 poll
+            cpu.aram[0x0940..0x0947].copy_from_slice(&[
+                0xE4, 0xFD, // MOV A, $FD
+                0xF0, 0x02, // BEQ +2 (to RET)
+                0xAB, 0x10, // INC $10
+                0x6F, // RET
+            ]);
+
+            cpu.pc = 0x085C;
+            cpu.sp = 0xEF;
+            cpu.a = 0x42;
+            cpu.x = 0x17;
+            cpu.y = 0x99;
+            cpu.psw = 0x00;
+            cpu.write(0x00FA, t0_target);
+            cpu.write(0x00FB, t1_target);
+            cpu.write(0x00F1, 0x03); // enable Timer 0 and Timer 1
+        }
+
+        // Run 2,400 native 32 kHz samples (76,800 CPU cycles = ~1,113 loop iterations)
+        let mut batch_out = [[0i16; 2]; 2400];
+        batch_apu.cpu_mut().clock_native_samples(&mut batch_out);
+
+        let mut step_out = [[0i16; 2]; 2400];
+        for slot in &mut step_out {
+            *slot = step_apu.cpu_mut().step_dsp_frame();
+        }
+
+        assert_eq!(
+            batch_out, step_out,
+            "audio mismatch for t0={t0_target} t1={t1_target}"
+        );
+        assert_eq!(
+            (
+                batch_apu.cpu().pc,
+                batch_apu.cpu().a,
+                batch_apu.cpu().x,
+                batch_apu.cpu().y,
+                batch_apu.cpu().sp,
+                batch_apu.cpu().psw,
+            ),
+            (
+                step_apu.cpu().pc,
+                step_apu.cpu().a,
+                step_apu.cpu().x,
+                step_apu.cpu().y,
+                step_apu.cpu().sp,
+                step_apu.cpu().psw,
+            ),
+            "CPU register mismatch for t0={t0_target} t1={t1_target}"
+        );
+        assert_eq!(
+            batch_apu.cpu().aram,
+            step_apu.cpu().aram,
+            "64 KiB ARAM mismatch for t0={t0_target} t1={t1_target}"
+        );
+        // Ensure both timers actually fired multiple times!
+        assert!(batch_apu.cpu().aram[0x0010] >= 2);
+        assert!(batch_apu.cpu().aram[0x0011] >= 2);
+    }
+}
